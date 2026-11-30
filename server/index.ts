@@ -85,8 +85,9 @@ app.use((req, res, next) => {
   res.on("finish", () => {
     const duration = Date.now() - start;
     if (path.startsWith("/api")) {
-      let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
-      if (capturedJsonResponse) {
+      const loggedPath = path.replace(/^(\/api\/review\/)[^/]+/, "$1[redacted]");
+      let logLine = `${req.method} ${loggedPath} ${res.statusCode} in ${duration}ms`;
+      if (capturedJsonResponse && path !== "/api/review-links") {
         logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
       }
 

@@ -3,7 +3,7 @@ import { spawn } from "child_process";
 import fs from "fs";
 import type { Server } from "http";
 import path from "path";
-import { storage } from "./storage";
+import { storage, withWriteTransaction } from "./storage";
 import {
   insertPostSchema,
   insertDealershipSchema,
@@ -53,6 +53,26 @@ import { findRecentVehicleDuplicate, recentVehicleBlockReason } from "./post-ded
 import { hostUploadedMedia, inferPostMediaType } from "./media-upload";
 import { SPECIALS_SOURCES, syncTalkingPointsFromSpecials } from "./specials-talking-sync";
 import { IgFieldError, normalizeIgFieldsForStorage, presentIgFields } from "@shared/ig-mentions";
+import {
+  ReviewLinkDisabledError,
+  ReviewLinkExpiredError,
+  ReviewLinkInvalidError,
+  REVIEW_NOINDEX_HEADERS,
+  WEEKLY_REVIEW_ACTOR,
+  commitApprovalWrites,
+  decideWeeklyApprovals,
+  mintReviewToken,
+  parseBatchApproveBody,
+  postInReviewWindow,
+  queueCoverage,
+  renderReviewMessage,
+  renderReviewPage,
+  reviewLinkSecret,
+  reviewLinkUrl,
+  summarizeBatchResults,
+  verifyReviewToken,
+  type ReviewScope,
+} from "./weekly-review";
 
 const ARCHIVE_REQUIRED_STATUSES = new Set(["scheduled", "approved", "published"]);
 const PUBLISH_GATE_PATCH_FIELDS = new Set([
@@ -1555,6 +1575,176 @@ export async function registerRoutes(server: Server, app: Express) {
     const success = storage.deleteCadenceSetting(parseInt(req.params.id));
     if (!success) return res.status(404).json({ error: "Not found" });
     res.json({ success: true });
+  });
+
+  function sendReviewHtml(res: { status: (code: number) => { set: (headers: Record<string, string>) => { type: (type: string) => { send: (body: string) => unknown } } } }, status: number, html: string) {
+    return res.status(status).set({ ...REVIEW_NOINDEX_HEADERS }).type("html").send(html);
+  }
+
+  function runWeeklyApproval(args: {
+    requestedIds: number[];
+    scope: ReviewScope | null;
+    store?: number;
+    approvedBy: string;
+  }) {
+    const allPosts = storage.getPosts();
+    const postsById = new Map(allPosts.map((post) => [post.id, post]));
+    const decision = decideWeeklyApprovals({
+      requestedIds: args.requestedIds,
+      postsById,
+      allPosts,
+      scope: args.scope,
+      store: args.store,
+      approvedBy: args.approvedBy,
+    });
+    for (const write of decision.writes) {
+      const existing = postsById.get(write.id);
+      if (existing) archivePostSourceOrThrow(existing, "approved", archiveFile);
+    }
+    commitApprovalWrites(decision.writes, {
+      transaction: withWriteTransaction,
+      update: (write) => storage.updatePost(write.id, write.patch),
+      log: (write) => {
+        storage.logActivity({
+          postId: write.id,
+          dealershipId: write.dealershipId,
+          action: "approved",
+          details: `Publish approved by ${write.patch.approvedBy}: hold cleared in the same action`,
+        });
+      },
+    });
+    return decision.results;
+  }
+
+  app.post("/api/review-links", (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    try {
+      const store = req.body?.store == null || req.body?.store === "" ? undefined : Number(req.body.store);
+      if (store != null && !storage.getDealership(store)) {
+        return res.status(400).json({ error: "Unknown store" });
+      }
+      const expiresInDays = req.body?.expiresInDays == null || req.body?.expiresInDays === ""
+        ? undefined
+        : Number(req.body.expiresInDays);
+      const minted = mintReviewToken({
+        from: req.body?.from,
+        to: req.body?.to,
+        store,
+        expiresInDays,
+      });
+      const configured = process.env.PUBLIC_APP_URL?.trim();
+      const base = configured || `${req.protocol}://${req.get("host")}`;
+      res.set(REVIEW_NOINDEX_HEADERS).json({
+        url: reviewLinkUrl(base, minted.token),
+        token: minted.token,
+        from: minted.payload.from,
+        to: minted.payload.to,
+        store: minted.payload.store ?? null,
+        exp: minted.payload.exp,
+        expiresAt: new Date(minted.payload.exp * 1000).toISOString(),
+      });
+    } catch (error) {
+      if (error instanceof ReviewLinkDisabledError) {
+        return res.status(503).json({ error: error.message });
+      }
+      return res.status(400).json({ error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
+  app.get("/review/:token", (req, res) => {
+    const token = String(req.params.token || "");
+    const secret = reviewLinkSecret();
+    if (!secret) {
+      return sendReviewHtml(res, 503, renderReviewMessage(
+        "Weekly review unavailable",
+        "Weekly review links are disabled. Set REVIEW_LINK_SECRET.",
+      ));
+    }
+    try {
+      const payload = verifyReviewToken(token, secret);
+      const dealerships = storage.getDealerships();
+      const posts = storage.getPosts(payload.store != null ? { dealershipId: payload.store } : undefined)
+        .filter((post) => postInReviewWindow(post, payload));
+      return sendReviewHtml(res, 200, renderReviewPage({ payload, token, posts, dealerships }));
+    } catch (error) {
+      if (error instanceof ReviewLinkExpiredError) {
+        return sendReviewHtml(res, 401, renderReviewMessage("Link expired", error.message));
+      }
+      return sendReviewHtml(res, 401, renderReviewMessage("Invalid link", "This review link is not valid."));
+    }
+  });
+
+  app.post("/api/review/:token/approve", (req, res) => {
+    const token = String(req.params.token || "");
+    const origin = req.get("origin");
+    if (origin && origin !== `${req.protocol}://${req.get("host")}`) {
+      return sendReviewHtml(res, 403, renderReviewMessage("Not allowed", "Cross-site approval was refused."));
+    }
+    const secret = reviewLinkSecret();
+    if (!secret) {
+      return sendReviewHtml(res, 503, renderReviewMessage(
+        "Weekly review unavailable",
+        "Weekly review links are disabled. Set REVIEW_LINK_SECRET.",
+      ));
+    }
+    try {
+      const payload = verifyReviewToken(token, secret);
+      const dealerships = storage.getDealerships();
+      const scoped = storage.getPosts(payload.store != null ? { dealershipId: payload.store } : undefined)
+        .filter((post) => postInReviewWindow(post, payload));
+      const results = runWeeklyApproval({
+        requestedIds: scoped.map((post) => post.id),
+        scope: payload,
+        approvedBy: WEEKLY_REVIEW_ACTOR,
+      });
+      const summary = summarizeBatchResults(results);
+      const posts = storage.getPosts(payload.store != null ? { dealershipId: payload.store } : undefined)
+        .filter((post) => postInReviewWindow(post, payload));
+      return sendReviewHtml(res, 200, renderReviewPage({ payload, token, posts, dealerships, summary }));
+    } catch (error) {
+      if (error instanceof ReviewLinkExpiredError) {
+        return sendReviewHtml(res, 401, renderReviewMessage("Link expired", error.message));
+      }
+      if (error instanceof ReviewLinkInvalidError) {
+        return sendReviewHtml(res, 401, renderReviewMessage("Invalid link", error.message));
+      }
+      const message = error instanceof Error ? error.message : "Approve failed";
+      return sendReviewHtml(res, 500, renderReviewMessage("Approve failed", message));
+    }
+  });
+
+  app.post("/api/posts/batch-approve", (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    let parsed: ReturnType<typeof parseBatchApproveBody>;
+    try {
+      parsed = parseBatchApproveBody(req.body);
+    } catch (error) {
+      return res.status(400).json({ error: error instanceof Error ? error.message : String(error) });
+    }
+    const storeId = parsed.scope?.store ?? parsed.store;
+    if (storeId != null && !storage.getDealership(storeId)) {
+      return res.status(400).json({ error: "Unknown store" });
+    }
+    const requestedIds = parsed.ids ?? storage.getPosts()
+      .filter((post) => parsed.scope && postInReviewWindow(post, parsed.scope))
+      .map((post) => post.id);
+    try {
+      const results = runWeeklyApproval({
+        requestedIds,
+        scope: parsed.scope,
+        store: parsed.store,
+        approvedBy: actorName(req, typeof req.body?.approvedBy === "string" ? req.body.approvedBy : undefined),
+      });
+      const summary = summarizeBatchResults(results);
+      res.json({ results, approved: summary.approved, skipped: summary.skipped });
+    } catch (error) {
+      res.status(500).json({ error: error instanceof Error ? error.message : "Batch approve failed" });
+    }
+  });
+
+  app.get("/api/queue/coverage", (req, res) => {
+    if (!requireAdmin(req, res)) return;
+    res.set(REVIEW_NOINDEX_HEADERS).json(queueCoverage(storage.getPosts(), storage.getDealerships()));
   });
 
   app.get("/api/activity", (req, res) => {

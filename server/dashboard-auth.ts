@@ -1,6 +1,6 @@
 import type { Request, Response, NextFunction } from "express";
 import { randomBytes, scryptSync, timingSafeEqual } from "crypto";
-import { cronAuthorized } from "./auth";
+import { cronAuthorized, safeEqual } from "./auth";
 
 export const ENGINE_DASHBOARD_PASSWORD_ENV = "ENGINE_DASHBOARD_PASSWORD";
 export const DASHBOARD_PINS_JSON_ENV = "DASHBOARD_PINS_JSON";
@@ -21,6 +21,26 @@ const CRON_SECRET_PATHS = new Set([
   "/api/drive/scan",
   "/api/notify/weekly",
 ]);
+
+/** Bot routes. Dashboard admin PIN, X-Cron-Secret, or Authorization: Bearer IMPORT_TOKEN. */
+const BOT_API_PATHS = new Set([
+  "/api/review-links",
+  "/api/posts/batch-approve",
+  "/api/queue/coverage",
+]);
+
+export function isPublicReviewApprovePath(path: string): boolean {
+  return /^\/api\/review\/[^/]+\/approve$/.test(path);
+}
+
+function importTokenAuthorized(req: Request): boolean {
+  const expected = process.env.IMPORT_TOKEN?.trim() || "";
+  if (!expected) return false;
+  const header = req.get("authorization") || "";
+  const presented = header.startsWith("Bearer ") ? header.slice("Bearer ".length).trim() : "";
+  if (!presented) return false;
+  return safeEqual(presented, expected);
+}
 
 const FAILURE_WINDOW_MS = 15 * 60 * 1000;
 const MAX_FAILURES = 10;
@@ -281,8 +301,9 @@ function rejectPin(req: Request, res: Response) {
 
 export function requireDashboardPassword(req: Request, res: Response, next: NextFunction) {
   if (!req.path.startsWith("/api") || !isDashboardProtectionEnabled()) return next();
-  if (PUBLIC_API_PATHS.has(req.path)) return next();
+  if (PUBLIC_API_PATHS.has(req.path) || isPublicReviewApprovePath(req.path)) return next();
   if (CRON_SECRET_PATHS.has(req.path) && cronAuthorized(req)) return next();
+  if (BOT_API_PATHS.has(req.path) && (cronAuthorized(req) || importTokenAuthorized(req))) return next();
   const rejected = rejectPin(req, res);
   if (rejected) return;
   return next();
