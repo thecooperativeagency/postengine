@@ -20,6 +20,7 @@ import PostForm from "@/pages/post-form";
 import ReviewQueue from "@/pages/review-queue";
 import CalendarPage from "@/pages/calendar-page";
 import Settings from "@/pages/settings";
+import BotTokens from "@/pages/bot-tokens";
 import {
   clearDashboardPassword,
   ENGINE_AUTH_REQUIRED_EVENT,
@@ -253,6 +254,7 @@ function AppContent() {
                 <Route path="/queue" component={() => <ReviewQueue dealershipFilter={dealershipFilter} />} />
                 <Route path="/calendar" component={() => <CalendarPage dealershipFilter={dealershipFilter} />} />
                 <Route path="/settings" component={Settings} />
+                <Route path="/bot-tokens" component={BotTokens} />
                 <Route component={NotFound} />
               </Switch>
             </Router>

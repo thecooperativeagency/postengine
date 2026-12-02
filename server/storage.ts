@@ -2,6 +2,8 @@ import {
   dealerships,
   posts,
   activityLog,
+  auditLog,
+  botTokens,
   cadenceSettings,
   engineModules,
   accountModules,
@@ -18,6 +20,8 @@ import {
   type InsertPost,
   type ActivityLog,
   type InsertActivityLog,
+  type AuditLogEntry,
+  type BotToken,
   type CadenceSetting,
   type InsertCadence,
   type EngineModule,
@@ -41,12 +45,13 @@ import {
 } from "@shared/schema";
 import { drizzle } from "drizzle-orm/better-sqlite3";
 import Database from "better-sqlite3";
-import { eq, desc, and, sql } from "drizzle-orm";
+import { eq, desc, and, sql, isNull } from "drizzle-orm";
 import { copyFileSync, existsSync, mkdirSync } from "fs";
 import { homedir } from "os";
 import path from "path";
 import { sanitizeLegacyCaption } from "./post-sanitizer";
 import { applyDatedPostColumnMigration } from "./post-column-migration";
+import { applyBotTokenMigration } from "./bot-token-migration";
 
 function resolveDatabasePath() {
   const configuredPath = process.env.POSTENGINE_DB_PATH?.trim() || process.env.SQLITE_PATH?.trim();
@@ -225,6 +230,18 @@ export interface IStorage {
   // Activity
   getActivityLog(limit?: number): ActivityLog[];
   logActivity(data: InsertActivityLog): ActivityLog;
+
+  // Bot tokens and audit
+  listBotTokens(): BotToken[];
+  getBotToken(id: number): BotToken | undefined;
+  getBotTokenByName(name: string): BotToken | undefined;
+  findActiveBotTokenByHash(tokenHash: string): BotToken | undefined;
+  createBotToken(data: { name: string; scopes: string; tokenHash: string }): BotToken;
+  revokeBotToken(id: number, revokedAt?: string): BotToken | undefined;
+  reissueBotToken(id: number, tokenHash: string): BotToken | undefined;
+  touchBotToken(id: number, usedAt?: string): void;
+  writeAudit(data: { actor: string; postId: number | null; action: string; createdAt?: string }): AuditLogEntry;
+  listAudit(postId?: number): AuditLogEntry[];
 }
 
 export class DatabaseStorage implements IStorage {
@@ -273,6 +290,7 @@ export class DatabaseStorage implements IStorage {
         notes TEXT,
         approved_at TEXT,
         approved_by TEXT,
+        approved_via TEXT,
         held_at TEXT,
         held_reason TEXT,
         status_before_hold TEXT,
@@ -529,6 +547,7 @@ export class DatabaseStorage implements IStorage {
       sqlite.exec(`ALTER TABLE posts ADD COLUMN tiktok_settings TEXT;`);
     }
     applyDatedPostColumnMigration(sqlite);
+    applyBotTokenMigration(sqlite);
 
     const dealershipColumns = sqlite.prepare(`PRAGMA table_info(dealerships)`).all() as Array<{ name: string }>;
     const dealershipColumnNames = new Set(dealershipColumns.map((col) => col.name));
@@ -1466,6 +1485,77 @@ export class DatabaseStorage implements IStorage {
       ...data,
       createdAt: new Date().toISOString(),
     }).returning().get();
+  }
+
+  listBotTokens(): BotToken[] {
+    return db.select().from(botTokens).orderBy(botTokens.name).all();
+  }
+
+  getBotToken(id: number): BotToken | undefined {
+    return db.select().from(botTokens).where(eq(botTokens.id, id)).get();
+  }
+
+  getBotTokenByName(name: string): BotToken | undefined {
+    return db.select().from(botTokens).where(eq(botTokens.name, name)).get();
+  }
+
+  findActiveBotTokenByHash(tokenHash: string): BotToken | undefined {
+    return db.select().from(botTokens).where(and(
+      eq(botTokens.tokenHash, tokenHash),
+      isNull(botTokens.revokedAt),
+    )).get();
+  }
+
+  createBotToken(data: { name: string; scopes: string; tokenHash: string }): BotToken {
+    return db.insert(botTokens).values({
+      name: data.name,
+      scopes: data.scopes,
+      tokenHash: data.tokenHash,
+      createdAt: new Date().toISOString(),
+      lastUsedAt: null,
+      revokedAt: null,
+    }).returning().get();
+  }
+
+  revokeBotToken(id: number, revokedAt = new Date().toISOString()): BotToken | undefined {
+    const existing = this.getBotToken(id);
+    if (!existing) return undefined;
+    if (existing.revokedAt) return existing;
+    return db.update(botTokens)
+      .set({ revokedAt })
+      .where(eq(botTokens.id, id))
+      .returning()
+      .get();
+  }
+
+  reissueBotToken(id: number, tokenHash: string): BotToken | undefined {
+    return db.update(botTokens)
+      .set({ tokenHash, revokedAt: null, lastUsedAt: null })
+      .where(eq(botTokens.id, id))
+      .returning()
+      .get();
+  }
+
+  touchBotToken(id: number, usedAt = new Date().toISOString()): void {
+    db.update(botTokens)
+      .set({ lastUsedAt: usedAt })
+      .where(and(eq(botTokens.id, id), isNull(botTokens.revokedAt)))
+      .run();
+  }
+
+  writeAudit(data: { actor: string; postId: number | null; action: string; createdAt?: string }): AuditLogEntry {
+    return db.insert(auditLog).values({
+      actor: data.actor,
+      postId: data.postId,
+      action: data.action,
+      createdAt: data.createdAt ?? new Date().toISOString(),
+    }).returning().get();
+  }
+
+  listAudit(postId?: number): AuditLogEntry[] {
+    const query = db.select().from(auditLog).orderBy(desc(auditLog.id));
+    if (postId === undefined) return query.all();
+    return db.select().from(auditLog).where(eq(auditLog.postId, postId)).orderBy(desc(auditLog.id)).all();
   }
 }
 

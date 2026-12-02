@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction } from "express";
 import { randomBytes, scryptSync, timingSafeEqual } from "crypto";
 import { cronAuthorized } from "./auth";
+import { authenticateBotToken, enforceBotScopes, readBearerToken } from "./bot-tokens";
 
 export const ENGINE_DASHBOARD_PASSWORD_ENV = "ENGINE_DASHBOARD_PASSWORD";
 export const DASHBOARD_PINS_JSON_ENV = "DASHBOARD_PINS_JSON";
@@ -280,9 +281,22 @@ function rejectPin(req: Request, res: Response) {
 }
 
 export function requireDashboardPassword(req: Request, res: Response, next: NextFunction) {
-  if (!req.path.startsWith("/api") || !isDashboardProtectionEnabled()) return next();
+  if (!req.path.startsWith("/api")) return next();
   if (PUBLIC_API_PATHS.has(req.path)) return next();
   if (CRON_SECRET_PATHS.has(req.path) && cronAuthorized(req)) return next();
+
+  const bearer = readBearerToken(req);
+  if (bearer) {
+    const bot = authenticateBotToken(bearer);
+    if (!bot) {
+      res.status(401).json({ error: "Unauthorized" });
+      return;
+    }
+    req.botToken = bot;
+    return enforceBotScopes(req, res, next);
+  }
+
+  if (!isDashboardProtectionEnabled()) return next();
   const rejected = rejectPin(req, res);
   if (rejected) return;
   return next();

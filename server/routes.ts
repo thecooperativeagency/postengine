@@ -61,6 +61,16 @@ import { findRecentVehicleDuplicate, recentVehicleBlockReason } from "./post-ded
 import { hostUploadedMedia, inferPostMediaType } from "./media-upload";
 import { SPECIALS_SOURCES, syncTalkingPointsFromSpecials } from "./specials-talking-sync";
 import { IgFieldError, normalizeIgFieldsForStorage, presentIgFields } from "@shared/ig-mentions";
+import {
+  generateBotToken,
+  hashBotToken,
+  hasApprovalRecord,
+  parseBotName,
+  parseScopeList,
+  postLockedForDraftEdit,
+  requestActor,
+  toPublicBotToken,
+} from "./bot-tokens";
 
 const ARCHIVE_REQUIRED_STATUSES = new Set(["scheduled", "approved", "published"]);
 const PUBLISH_GATE_PATCH_FIELDS = new Set([
@@ -74,7 +84,28 @@ const PUBLISH_GATE_PATCH_FIELDS = new Set([
   "scheduleExpiryExempt",
   "rescheduledFrom",
   "rescheduledAt",
+  "approvedVia",
 ]);
+
+function requirePinAdmin(req: { botToken?: { name: string }; dashboardUser?: { dealershipIds: number[] | null } }, res: { status: (code: number) => { json: (body: unknown) => unknown } }) {
+  if (req.botToken) {
+    res.status(403).json({ error: "Forbidden" });
+    return false;
+  }
+  return requireAdmin(req, res);
+}
+
+function recordAudit(req: { botToken?: { name: string } }, postId: number, action: "approve" | "reject" | "publish" | "schedule") {
+  storage.writeAudit({ actor: requestActor(req), postId, action });
+}
+
+/** Posty sends `{ ids: [...] }` or `{ id }`. */
+function readApprovePublishIds(body: unknown): number[] {
+  const record = body && typeof body === "object" ? body as { ids?: unknown; id?: unknown } : {};
+  if (Array.isArray(record.ids)) return record.ids.map((id) => Number(id));
+  if (record.id !== undefined && record.id !== null && record.id !== "") return [Number(record.id)];
+  return [];
+}
 
 function requireAdmin(req: { dashboardUser?: { dealershipIds: number[] | null } }, res: { status: (code: number) => { json: (body: unknown) => unknown } }) {
   if (req.dashboardUser && req.dashboardUser.dealershipIds !== null) {
@@ -84,9 +115,6 @@ function requireAdmin(req: { dashboardUser?: { dealershipIds: number[] | null } 
   return true;
 }
 
-function actorName(req: { dashboardUser?: { name?: string } }, fallback?: string) {
-  return (typeof fallback === "string" && fallback.trim()) || req.dashboardUser?.name || "unknown";
-}
 const DEFAULT_HIDDEN_POST_STATUSES = new Set(["rejected", "expired"]);
 const DRIVE_SCAN_STALE_MS = 30 * 60 * 1000;
 function sweepStaleDriveScanJobs(now = Date.now()) {
@@ -516,6 +544,9 @@ export async function registerRoutes(server: Server, app: Express) {
           error: "Use the publish-approval, hold, or expiry endpoints to change this status",
         });
       }
+      if (req.botToken && data.status !== "draft" && data.status !== "queued") {
+        return res.status(403).json({ error: "This token can only create draft posts" });
+      }
       const tiktokErrors = tiktokWriteErrors(data);
       if (tiktokErrors.length > 0) {
         return res.status(400).json({ error: tiktokErrors.join("; "), errors: tiktokErrors });
@@ -579,6 +610,22 @@ export async function registerRoutes(server: Server, app: Express) {
         error: "Use the publish-approval, hold, or expiry endpoints to change this status",
       });
     }
+    const scheduledForChanged = Object.prototype.hasOwnProperty.call(req.body ?? {}, "scheduledFor")
+      && req.body.scheduledFor !== existing.scheduledFor;
+    if (req.botToken) {
+      const bodyKeys = Object.keys(req.body ?? {});
+      const draftKeys = bodyKeys.filter((key) => {
+        if (key === "scheduledFor" || key === "hold" || key === "reason") return false;
+        if (key === "status" && req.body?.status === "rejected") return false;
+        return true;
+      });
+      if (draftKeys.length > 0 && postLockedForDraftEdit(existing)) {
+        return res.status(403).json({ error: "Cannot edit an approved or published post" });
+      }
+      if (scheduledForChanged && existing.status === "published") {
+        return res.status(403).json({ error: "Cannot reschedule a published post" });
+      }
+    }
     if (holdRequest.hold && (existing.status === "published" || existing.status === "rejected" || body.status === "published" || body.status === "rejected")) {
       return res.status(400).json({ error: "Cannot hold a published or rejected post" });
     }
@@ -586,8 +633,6 @@ export async function registerRoutes(server: Server, app: Express) {
     if (tiktokErrors.length > 0) {
       return res.status(400).json({ error: tiktokErrors.join("; "), errors: tiktokErrors });
     }
-    const scheduledForChanged = Object.prototype.hasOwnProperty.call(req.body ?? {}, "scheduledFor")
-      && req.body.scheduledFor !== existing.scheduledFor;
     const copyFields = ["caption", "captionFacebook", "captionGmb", "captionTiktok", "vehicleInfo"] as const;
     const copyChanged = copyFields.some((field) => Object.prototype.hasOwnProperty.call(req.body ?? {}, field) && req.body[field] !== existing[field]);
     const nextEvergreen = Object.prototype.hasOwnProperty.call(datedFields.patch, "isEvergreen")
@@ -644,7 +689,9 @@ export async function registerRoutes(server: Server, app: Express) {
         action: body.status,
         details: `Post ${body.status}: ${presented.vehicleInfo || presented.postType}`,
       });
+      if (body.status === "rejected") recordAudit(req, presented.id, "reject");
     }
+    if (scheduledForChanged) recordAudit(req, presented.id, "schedule");
 
     res.json(presented);
   });
@@ -819,6 +866,7 @@ export async function registerRoutes(server: Server, app: Express) {
           action: "scheduled",
           details: `Post approved & scheduled: ${updated.vehicleInfo || updated.postType}`,
         });
+        recordAudit(req, updated.id, "approve");
       },
     });
 
@@ -932,12 +980,8 @@ export async function registerRoutes(server: Server, app: Express) {
     const post = storage.getPost(postId);
     if (!post || !dashboardCanSeeDealership(req, post.dealershipId)) return res.status(404).json({ error: "Not found" });
 
-    if (!publishEnabled()) {
-      if (post.status !== "approved" || !post.approvedAt?.trim() || !post.approvedBy?.trim()) {
-        return res.status(409).json({
-          error: "Manual publish requires status approved with approved_at and approved_by when PUBLISH_ENABLED is not true",
-        });
-      }
+    if (!hasApprovalRecord(post)) {
+      return res.status(403).json({ error: "Publishing requires an approval record" });
     }
     const gate = evaluatePublishGate(post);
     if (!gate.ok) {
@@ -956,6 +1000,7 @@ export async function registerRoutes(server: Server, app: Express) {
       return res.status(409).json({ error: message });
     }
 
+    recordAudit(req, postId, "publish");
     const result = await publishPost(postId, { manual: true });
     res.json(result);
   });
@@ -1047,8 +1092,59 @@ export async function registerRoutes(server: Server, app: Express) {
     res.json(updated);
   });
 
+  app.post("/api/posts/:id/approve", (req, res) => {
+    const postId = Number(req.params.id);
+    const existing = storage.getPost(postId);
+    if (!existing || !dashboardCanSeeDealership(req, existing.dealershipId)) {
+      return res.status(404).json({ error: "Post not found" });
+    }
+    if (hasApprovalRecord(existing)) {
+      return res.json(existing);
+    }
+    const siblings = storage.getPosts({ dealershipId: existing.dealershipId });
+    const decision = evaluateApproveForPublish(existing, siblings, new Date());
+    if (!decision.ok) return res.status(400).json({ error: decision.reason });
+    const actor = requestActor(req);
+    const updated = storage.updatePost(postId, {
+      approvedAt: new Date().toISOString(),
+      approvedBy: actor,
+      approvedVia: actor,
+    });
+    if (!updated) return res.status(500).json({ error: "Failed to update post" });
+    storage.logActivity({
+      postId: updated.id,
+      dealershipId: updated.dealershipId,
+      action: "approved",
+      details: `Approval recorded by ${actor}: ${updated.vehicleInfo || updated.postType}`,
+    });
+    recordAudit(req, updated.id, "approve");
+    res.json(updated);
+  });
+
+  app.post("/api/posts/:id/reject", (req, res) => {
+    const postId = Number(req.params.id);
+    const existing = storage.getPost(postId);
+    if (!existing || !dashboardCanSeeDealership(req, existing.dealershipId)) {
+      return res.status(404).json({ error: "Post not found" });
+    }
+    if (existing.status === "published") {
+      return res.status(409).json({ error: "Cannot reject a published post" });
+    }
+    if (existing.status === "rejected") return res.json(existing);
+    const updated = storage.updatePost(postId, { status: "rejected" });
+    if (!updated) return res.status(500).json({ error: "Failed to update post" });
+    storage.logActivity({
+      postId: updated.id,
+      dealershipId: updated.dealershipId,
+      action: "rejected",
+      details: `Post rejected by ${requestActor(req)}: ${updated.vehicleInfo || updated.postType}`,
+    });
+    recordAudit(req, updated.id, "reject");
+    res.json(updated);
+  });
+
   app.post("/api/posts/approve-publish", (req, res) => {
-    const ids = Array.isArray(req.body?.ids) ? req.body.ids.map((id: unknown) => Number(id)) : [];
+    const ids = readApprovePublishIds(req.body);
     if (ids.length === 0 || ids.some((id: number) => !Number.isInteger(id))) {
       return res.status(400).json({ error: "ids must be an array of post IDs" });
     }
@@ -1058,14 +1154,27 @@ export async function registerRoutes(server: Server, app: Express) {
       const allowed = validateNov6PublishApproval(ids, dateYmd, nonce);
       if (!allowed.ok) return res.status(400).json({ error: allowed.reason });
     }
-    const approvedBy = actorName(req, req.body?.approvedBy);
+    if (req.botToken) {
+      for (const id of ids) {
+        const existing = storage.getPost(id);
+        if (!existing || !dashboardCanSeeDealership(req, existing.dealershipId)) {
+          return res.status(404).json({ error: "Post not found" });
+        }
+        if (!hasApprovalRecord(existing)) {
+          return res.status(403).json({ error: "approve-publish requires an approval record" });
+        }
+      }
+    }
+    const approvedBy = requestActor(req);
     const now = new Date();
     const successful = [];
     const failed = [];
     let patch;
-    try {
-      patch = buildApprovePublishPatch(approvedBy, now);
-    } catch (error) {
+      try {
+        patch = req.botToken
+          ? { status: "approved" as const }
+          : buildApprovePublishPatch(approvedBy, now, "admin");
+      } catch (error) {
       return res.status(400).json({ error: error instanceof Error ? error.message : String(error) });
     }
 
@@ -1101,6 +1210,7 @@ export async function registerRoutes(server: Server, app: Express) {
         action: "approved",
         details: `Publish approved by ${approvedBy}: ${updated.vehicleInfo || updated.postType}`,
       });
+      recordAudit(req, updated.id, "approve");
       successful.push(updated);
     }
 
@@ -1634,5 +1744,41 @@ export async function registerRoutes(server: Server, app: Express) {
       dealerships: perDealership,
       recentActivity,
     });
+  });
+
+  app.get("/api/admin/bot-tokens", (req, res) => {
+    if (!requirePinAdmin(req, res)) return;
+    res.json({ bots: storage.listBotTokens().map(toPublicBotToken) });
+  });
+
+  app.post("/api/admin/bot-tokens", (req, res) => {
+    if (!requirePinAdmin(req, res)) return;
+    const name = parseBotName(req.body?.name);
+    const scopes = parseScopeList(req.body?.scopes);
+    if (!name) return res.status(400).json({ error: "name must be a short lowercase identifier" });
+    if (!scopes) return res.status(400).json({ error: "scopes must list known bot scopes" });
+    if (storage.getBotTokenByName(name)) {
+      return res.status(409).json({ error: "A token with that name already exists. Reissue it instead." });
+    }
+    const token = generateBotToken();
+    const row = storage.createBotToken({ name, scopes: JSON.stringify(scopes), tokenHash: hashBotToken(token) });
+    res.status(201).json({ token, bot: toPublicBotToken(row) });
+  });
+
+  app.post("/api/admin/bot-tokens/:id/revoke", (req, res) => {
+    if (!requirePinAdmin(req, res)) return;
+    const row = storage.revokeBotToken(Number(req.params.id));
+    if (!row) return res.status(404).json({ error: "Not found" });
+    res.json({ bot: toPublicBotToken(row) });
+  });
+
+  app.post("/api/admin/bot-tokens/:id/reissue", (req, res) => {
+    if (!requirePinAdmin(req, res)) return;
+    const existing = storage.getBotToken(Number(req.params.id));
+    if (!existing) return res.status(404).json({ error: "Not found" });
+    const token = generateBotToken();
+    const row = storage.reissueBotToken(existing.id, hashBotToken(token));
+    if (!row) return res.status(404).json({ error: "Not found" });
+    res.json({ token, bot: toPublicBotToken(row) });
   });
 }

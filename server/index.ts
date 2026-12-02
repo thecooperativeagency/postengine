@@ -6,6 +6,7 @@ import { startMissedSlotRescheduler } from "./missed-slot-reschedule";
 import { startPublishPoller } from "./zernio-publisher";
 import { DATABASE_PATH, storage } from "./storage";
 import { dashboardAuthProblems, requireDashboardPassword, setDashboardDealerships } from "./dashboard-auth";
+import { redactForLog } from "./bot-tokens";
 import { getPublicMediaDir, PUBLIC_MEDIA_ROUTE_PREFIX } from "./public-media";
 import { handleAdminImport } from "./admin-import";
 import { driveScanEnabled, publishEnabled } from "./publish-switch";
@@ -87,7 +88,7 @@ app.use((req, res, next) => {
     if (path.startsWith("/api")) {
       let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
       if (capturedJsonResponse) {
-        logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
+        logLine += ` :: ${JSON.stringify(redactForLog(capturedJsonResponse))}`;
       }
 
       log(logLine);

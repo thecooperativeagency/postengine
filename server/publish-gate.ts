@@ -297,15 +297,17 @@ export function buildReleaseHoldPatch(post: PublishGatePost) {
   };
 }
 
-export function buildApprovePublishPatch(approvedBy: string, now = new Date()) {
+export function buildApprovePublishPatch(approvedBy: string, now = new Date(), approvedVia?: string) {
   const name = approvedBy.trim();
   if (!name) {
     throw new Error("approvedBy is required");
   }
+  const via = approvedVia?.trim();
   return {
     status: "approved" as const,
     approvedAt: now.toISOString(),
     approvedBy: name,
+    ...(via ? { approvedVia: via } : {}),
   };
 }
 
