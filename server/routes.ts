@@ -31,6 +31,14 @@ import {
 } from "./publish-gate";
 import { runMissedSlotReschedule } from "./missed-slot-reschedule";
 import {
+  approvePublishStatus,
+  classifyPostText,
+  datedOccasionPassed,
+  postDatingAnchor,
+  postDatingText,
+  readDatedPostFields,
+} from "./dated-post";
+import {
   NOV6_2026_APPROVE_NONCE,
   NOV6_2026_READY_POST_IDS,
   validateNov6PublishApproval,
@@ -488,10 +496,18 @@ export async function registerRoutes(server: Server, app: Express) {
   app.post("/api/posts", (req, res) => {
     try {
       const body = req.body && typeof req.body === "object" ? { ...req.body } : {};
+      const datedFields = readDatedPostFields(body);
+      if (!datedFields.ok) return res.status(400).json({ error: datedFields.error });
+      Object.assign(body, datedFields.patch);
+      const explicitOccasion = Object.prototype.hasOwnProperty.call(datedFields.patch, "occasionDate");
       const holdRequest = readHoldRequest(body);
       normalizeTikTokForStorage(body);
       normalizeIgFieldsForStorage(body);
       const data = insertPostSchema.parse(body);
+      if (data.isEvergreen !== true && !explicitOccasion) {
+        const occasionDate = classifyPostText(postDatingText(data), postDatingAnchor(data)).occasionDate;
+        if (occasionDate) data.occasionDate = occasionDate;
+      }
       if (!dashboardCanSeeDealership(req, data.dealershipId)) {
         return res.status(404).json({ error: "Not found" });
       }
@@ -544,6 +560,10 @@ export async function registerRoutes(server: Server, app: Express) {
     }
 
     const body = { ...req.body };
+    const datedFields = readDatedPostFields(body);
+    if (!datedFields.ok) return res.status(400).json({ error: datedFields.error });
+    Object.assign(body, datedFields.patch);
+    const explicitOccasion = Object.prototype.hasOwnProperty.call(datedFields.patch, "occasionDate");
     const holdRequest = readHoldRequest(body);
     for (const field of PUBLISH_GATE_PATCH_FIELDS) delete body[field];
     try {
@@ -568,6 +588,22 @@ export async function registerRoutes(server: Server, app: Express) {
     }
     const scheduledForChanged = Object.prototype.hasOwnProperty.call(req.body ?? {}, "scheduledFor")
       && req.body.scheduledFor !== existing.scheduledFor;
+    const copyFields = ["caption", "captionFacebook", "captionGmb", "captionTiktok", "vehicleInfo"] as const;
+    const copyChanged = copyFields.some((field) => Object.prototype.hasOwnProperty.call(req.body ?? {}, field) && req.body[field] !== existing[field]);
+    const nextEvergreen = Object.prototype.hasOwnProperty.call(datedFields.patch, "isEvergreen")
+      ? datedFields.patch.isEvergreen
+      : existing.isEvergreen;
+    if (copyChanged && !explicitOccasion && nextEvergreen !== true) {
+      const merged = {
+        vehicleInfo: body.vehicleInfo !== undefined ? body.vehicleInfo : existing.vehicleInfo,
+        caption: body.caption !== undefined ? body.caption : existing.caption,
+        captionFacebook: body.captionFacebook !== undefined ? body.captionFacebook : existing.captionFacebook,
+        captionGmb: body.captionGmb !== undefined ? body.captionGmb : existing.captionGmb,
+        captionTiktok: body.captionTiktok !== undefined ? body.captionTiktok : existing.captionTiktok,
+        scheduledFor: body.scheduledFor !== undefined ? body.scheduledFor : existing.scheduledFor,
+      };
+      body.occasionDate = classifyPostText(postDatingText(merged), postDatingAnchor(merged)).occasionDate;
+    }
 
     try {
       archivePostSourceOrThrow(existing, body.status, archiveFile);
@@ -1051,7 +1087,10 @@ export async function registerRoutes(server: Server, app: Express) {
         failed.push({ id, error: error instanceof Error ? error.message : String(error) });
         continue;
       }
-      const updated = storage.updatePost(id, patch as any);
+      const updated = storage.updatePost(id, {
+        ...patch,
+        ...(existing.status === "expired" ? { expiredAt: null, expiredReason: null } : {}),
+      } as any);
       if (!updated) {
         failed.push({ id, error: "Failed to update post" });
         continue;
@@ -1067,7 +1106,7 @@ export async function registerRoutes(server: Server, app: Express) {
 
     // Approve only marks the post. The publish gate and poller send it later.
 
-    res.status(failed.length > 0 ? 207 : 200).json({
+    res.status(approvePublishStatus(successful.length, failed)).json({
       successful,
       failed,
       approvedBy,
@@ -1082,6 +1121,11 @@ export async function registerRoutes(server: Server, app: Express) {
     const post = storage.getPost(postId);
     if (!post || !dashboardCanSeeDealership(req, post.dealershipId)) return res.status(404).json({ error: "Not found" });
     if (post.status !== "expired") return res.status(409).json({ error: "Post is not expired" });
+    if (post.isEvergreen !== true && datedOccasionPassed(post)) {
+      return res.status(409).json({
+        error: "This dated post's occasion has passed. Set isEvergreen to true before restoring it.",
+      });
+    }
     const updated = storage.updatePost(postId, buildRestoreExpiredPatch());
     if (!updated) return res.status(500).json({ error: "Failed to update post" });
     storage.logActivity({

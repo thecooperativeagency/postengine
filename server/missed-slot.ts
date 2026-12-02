@@ -1,3 +1,4 @@
+import { resolveDatedDeadline, type DatedDeadline } from "./dated-post";
 import {
   CHICAGO_TZ,
   addUtcDays,
@@ -26,9 +27,19 @@ export type MissedSlotMove<T extends PublishGatePost = PublishGatePost> = {
   post: T;
 };
 
+export type MissedSlotExpiration<T extends PublishGatePost = PublishGatePost> = {
+  id: number;
+  dealershipId: number;
+  status: string;
+  reason: string;
+  occasionDate: string | null;
+  post: T;
+};
+
 export type MissedSlotRescheduleResult<T extends PublishGatePost = PublishGatePost> = {
   posts: T[];
   moves: Array<MissedSlotMove<T>>;
+  expirations: Array<MissedSlotExpiration<T>>;
 };
 
 export function postOccupiesChicagoDay(post: PublishGatePost): string | null {
@@ -96,6 +107,32 @@ export function missedSlotMoveLogDetails(from: string, to: string): string {
   return `Moved missed slot from ${fromChicago ?? from} to ${toChicago ?? to} (${CHICAGO_TZ})`;
 }
 
+function canExpireDatedPost(post: PublishGatePost): boolean {
+  if (post.isEvergreen === true) return false;
+  if (post.status === "held" || post.heldAt) return false;
+  if (post.status !== "scheduled" && post.status !== "approved") return false;
+  if (post.publishedAt) return false;
+  if (evaluatePublishIdempotency(post).zernioIds.length > 0) return false;
+  return true;
+}
+
+function passedOccasionReason(deadline: DatedDeadline, now: Date): string | null {
+  if (!deadline.dated || !deadline.deadlineAt) return null;
+  if (now.getTime() < deadline.deadlineAt.getTime()) return null;
+  const when = deadline.label || deadline.occasionDate || "dated occasion";
+  return `Dated post occasion passed (${when}); not rolled forward`;
+}
+
+function rollCrossesDeadline(deadline: DatedDeadline, nextSlot: Date): string | null {
+  if (!deadline.dated) return null;
+  const when = deadline.label || deadline.occasionDate || "dated occasion";
+  if (!deadline.deadlineAt) {
+    return `Dated post (${when}) has no occasion date; not rolled forward`;
+  }
+  if (nextSlot.getTime() < deadline.deadlineAt.getTime()) return null;
+  return `Rolling this dated post to ${formatChicagoYmd(nextSlot)} would pass its occasion (${when})`;
+}
+
 export function applyMissedSlotReschedule<T extends PublishGatePost>(
   posts: T[],
   now = new Date(),
@@ -116,20 +153,62 @@ export function applyMissedSlotReschedule<T extends PublishGatePost>(
     if (day) ensureStore(post.dealershipId).add(day);
   }
 
-  const candidates = posts
-    .filter((post) => shouldRescheduleMissedPost(post, now, windowMs))
-    .sort((a, b) => String(a.scheduledFor).localeCompare(String(b.scheduledFor)) || a.id - b.id);
-
   const byId = new Map(posts.map((post) => [post.id, post]));
   const moves: Array<MissedSlotMove<T>> = [];
+  const expirations: Array<MissedSlotExpiration<T>> = [];
+  const expiredIds = new Set<number>();
+
+  const expire = (post: T, reason: string, deadline: DatedDeadline) => {
+    const days = ensureStore(post.dealershipId);
+    const currentDay = postOccupiesChicagoDay(post);
+    if (currentDay) days.delete(currentDay);
+    const occasionDate = post.occasionDate || deadline.occasionDate || null;
+    const updated = {
+      ...post,
+      status: "expired",
+      expiredAt: now.toISOString(),
+      expiredReason: reason,
+      occasionDate,
+    };
+    byId.set(post.id, updated);
+    expiredIds.add(post.id);
+    expirations.push({
+      id: post.id,
+      dealershipId: post.dealershipId,
+      status: post.status,
+      reason,
+      occasionDate,
+      post: updated,
+    });
+  };
+
+  const datedPosts = [...posts].sort((a, b) => String(a.scheduledFor).localeCompare(String(b.scheduledFor)) || a.id - b.id);
+  for (const post of datedPosts) {
+    if (!canExpireDatedPost(post)) continue;
+    const deadline = resolveDatedDeadline(post, now);
+    const reason = passedOccasionReason(deadline, now);
+    if (!reason) continue;
+    expire(post, reason, deadline);
+  }
+
+  const candidates = posts
+    .filter((post) => !expiredIds.has(post.id) && shouldRescheduleMissedPost(post, now, windowMs))
+    .sort((a, b) => String(a.scheduledFor).localeCompare(String(b.scheduledFor)) || a.id - b.id);
 
   for (const post of candidates) {
     const days = ensureStore(post.dealershipId);
     const currentDay = postOccupiesChicagoDay(post);
     if (currentDay) days.delete(currentDay);
     const nextSlot = nextOpenSlot(post, days, now);
+    const deadline = resolveDatedDeadline(post, now);
+    const blocked = rollCrossesDeadline(deadline, nextSlot);
+    if (blocked) {
+      expire(post, blocked, deadline);
+      continue;
+    }
     const patch = buildMissedSlotReschedulePatch(post, nextSlot, now);
-    const updated = { ...post, ...patch };
+    const occasionDate = post.occasionDate || deadline.occasionDate || null;
+    const updated = { ...post, ...patch, ...(occasionDate && !post.occasionDate ? { occasionDate } : {}) };
     byId.set(post.id, updated);
     days.add(formatChicagoYmd(nextSlot));
     moves.push({
@@ -147,5 +226,6 @@ export function applyMissedSlotReschedule<T extends PublishGatePost>(
   return {
     posts: posts.map((post) => byId.get(post.id) ?? post),
     moves,
+    expirations,
   };
 }

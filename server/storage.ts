@@ -46,6 +46,7 @@ import { copyFileSync, existsSync, mkdirSync } from "fs";
 import { homedir } from "os";
 import path from "path";
 import { sanitizeLegacyCaption } from "./post-sanitizer";
+import { applyDatedPostColumnMigration } from "./post-column-migration";
 
 function resolveDatabasePath() {
   const configuredPath = process.env.POSTENGINE_DB_PATH?.trim() || process.env.SQLITE_PATH?.trim();
@@ -277,6 +278,9 @@ export class DatabaseStorage implements IStorage {
         status_before_hold TEXT,
         expired_at TEXT,
         expired_reason TEXT,
+        occasion_date TEXT,
+        expires_at TEXT,
+        is_evergreen INTEGER,
         schedule_expiry_exempt INTEGER NOT NULL DEFAULT 0,
         rescheduled_from TEXT,
         rescheduled_at TEXT,
@@ -524,6 +528,7 @@ export class DatabaseStorage implements IStorage {
     if (!postColumnNames.has("tiktok_settings")) {
       sqlite.exec(`ALTER TABLE posts ADD COLUMN tiktok_settings TEXT;`);
     }
+    applyDatedPostColumnMigration(sqlite);
 
     const dealershipColumns = sqlite.prepare(`PRAGMA table_info(dealerships)`).all() as Array<{ name: string }>;
     const dealershipColumnNames = new Set(dealershipColumns.map((col) => col.name));

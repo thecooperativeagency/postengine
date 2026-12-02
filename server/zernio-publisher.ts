@@ -13,6 +13,7 @@ import { cleanupNormalizedImage, normalizeImageForSocial } from "./image-normali
 import { hostPublicMediaFile } from "./public-media";
 import { withPublishLock } from "./publish-lock";
 import { canStartPublish, publishEnabled, shouldStartPublishPoller, tiktokPublishEnabled } from "./publish-switch";
+import { DATED_PUBLISH_BLOCK_REASON, pollerSkipsPost } from "./dated-post";
 import { evaluatePublishGate, evaluatePublishIdempotency, selectPublishablePosts } from "./publish-gate";
 import { runMissedSlotReschedule } from "./missed-slot-reschedule";
 import { resolveBin } from "./local-bin";
@@ -270,6 +271,13 @@ export async function publishPost(
   }
   const existing = storage.getPost(postId);
   if (!existing) return { success: false, results: { error: "Post not found" } };
+  if (pollerSkipsPost(existing)) {
+    const reason = existing.status === "expired"
+      ? "Post is expired and will not be published"
+      : DATED_PUBLISH_BLOCK_REASON;
+    console.error(`[Zernio] Publish skipped for post ${postId}: ${reason}`);
+    return { success: false, results: { skipped: true, error: reason } };
+  }
   if (!publishEnabled() && options.manual) {
     const gate = evaluatePublishGate(existing);
     if (!gate.ok) {
@@ -780,12 +788,16 @@ export function startPublishPoller(): boolean {
           .join("; ");
         console.log(`[Zernio] Rescheduled ${moved.moves.length} missed post(s) before polling: ${summary}`);
       }
+      if (moved.expirations.length > 0) {
+        const summary = moved.expirations.map((expiration) => `#${expiration.id} ${expiration.reason}`).join("; ");
+        console.log(`[Zernio] Expired ${moved.expirations.length} dated post(s) before polling: ${summary}`);
+      }
     } catch (error) {
       console.error("[Zernio] Missed-slot reschedule failed:", error);
     }
     const now = new Date();
     const approvedPosts = storage.getPosts({ status: "approved" });
-    const duePosts = selectPublishablePosts(approvedPosts, now);
+    const duePosts = selectPublishablePosts(approvedPosts, now).filter((post) => !pollerSkipsPost(post, now));
 
     const blockedScheduled = storage.getPosts({ status: "scheduled" }).filter((post) => {
       if (!post.scheduledFor) return false;
@@ -814,6 +826,10 @@ export function startPublishPoller(): boolean {
     console.log(`[Zernio] ${duePosts.length} approved post(s) due for publishing...`);
 
     for (const post of duePosts) {
+      if (pollerSkipsPost(post, now)) {
+        console.error(`[Zernio] Skipping post ${post.id}: ${post.status === "expired" ? "expired" : DATED_PUBLISH_BLOCK_REASON}`);
+        continue;
+      }
       try {
         console.log(`[Zernio] Publishing post ${post.id}: ${post.vehicleInfo}`);
         const result = await publishPost(post.id);
