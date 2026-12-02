@@ -99,6 +99,14 @@ function recordAudit(req: { botToken?: { name: string } }, postId: number, actio
   storage.writeAudit({ actor: requestActor(req), postId, action });
 }
 
+/** Posty sends `{ ids: [...] }` or `{ id }`. */
+function readApprovePublishIds(body: unknown): number[] {
+  const record = body && typeof body === "object" ? body as { ids?: unknown; id?: unknown } : {};
+  if (Array.isArray(record.ids)) return record.ids.map((id) => Number(id));
+  if (record.id !== undefined && record.id !== null && record.id !== "") return [Number(record.id)];
+  return [];
+}
+
 function requireAdmin(req: { dashboardUser?: { dealershipIds: number[] | null } }, res: { status: (code: number) => { json: (body: unknown) => unknown } }) {
   if (req.dashboardUser && req.dashboardUser.dealershipIds !== null) {
     res.status(403).json({ error: "Forbidden" });
@@ -1136,7 +1144,7 @@ export async function registerRoutes(server: Server, app: Express) {
   });
 
   app.post("/api/posts/approve-publish", (req, res) => {
-    const ids = Array.isArray(req.body?.ids) ? req.body.ids.map((id: unknown) => Number(id)) : [];
+    const ids = readApprovePublishIds(req.body);
     if (ids.length === 0 || ids.some((id: number) => !Number.isInteger(id))) {
       return res.status(400).json({ error: "ids must be an array of post IDs" });
     }

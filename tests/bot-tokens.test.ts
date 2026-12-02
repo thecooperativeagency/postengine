@@ -29,7 +29,8 @@ const {
   redactForLog,
 } = await import("../server/bot-tokens.ts");
 const { applyBotTokenMigration } = await import("../server/bot-token-migration.ts");
-const { DATED_PUBLISH_BLOCK_REASON, PAST_OCCASION_APPROVAL_REASON } = await import("../server/dated-post.ts");
+const { DATED_PUBLISH_BLOCK_REASON, PAST_OCCASION_APPROVAL_REASON, pollerSkipsPost } = await import("../server/dated-post.ts");
+const { selectPublishablePosts } = await import("../server/publish-gate.ts");
 
 const PIN = "24680";
 const POSTY_SCOPES = ["queue:read", "posts:review", "posts:publish", "cadence:write"];
@@ -87,6 +88,106 @@ test("migration adds bot_tokens, audit_log, and approved_via", () => {
   assert.equal(tables.has("bot_tokens"), true);
   assert.equal(tables.has("audit_log"), true);
   assert.deepEqual(applyBotTokenMigration(db), []);
+  db.close();
+});
+
+test("legacy approved rows with a null approver stay publishable after migration", () => {
+  const db = new Database(":memory:");
+  db.exec(`
+    CREATE TABLE posts (
+      id INTEGER PRIMARY KEY,
+      dealership_id INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      vehicle_info TEXT,
+      caption TEXT,
+      scheduled_for TEXT,
+      approved_at TEXT,
+      approved_by TEXT,
+      held_at TEXT,
+      publish_backoff_until TEXT,
+      is_evergreen INTEGER
+    );
+    CREATE TABLE activity_log (
+      id INTEGER PRIMARY KEY,
+      post_id INTEGER,
+      action TEXT NOT NULL,
+      details TEXT,
+      created_at TEXT NOT NULL
+    );
+  `);
+  const due = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+  const keptAt = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+  db.prepare(`
+    INSERT INTO posts (id, dealership_id, status, vehicle_info, caption, scheduled_for, approved_at, approved_by)
+    VALUES
+      (1, 1, 'approved', 'Legacy null approver', 'Showroom photo.', ?, NULL, NULL),
+      (2, 1, 'approved', 'Already recorded', 'Showroom photo.', ?, ?, 'Lance Faucheux'),
+      (3, 1, 'scheduled', 'Not approved', 'Showroom photo.', ?, NULL, NULL)
+  `).run(due, due, keptAt, due);
+  db.prepare(`
+    INSERT INTO activity_log (post_id, action, details, created_at)
+    VALUES (1, 'approved', 'Publish approved by Lance Faucheux: Legacy null approver', ?)
+  `).run(keptAt);
+
+  const added = applyBotTokenMigration(db);
+  assert.deepEqual(added, ["posts.approved_via"]);
+  const legacy = db.prepare("SELECT * FROM posts WHERE id = 1").get() as {
+    approved_at: string;
+    approved_by: string;
+    approved_via: string;
+    status: string;
+  };
+  assert.equal(legacy.status, "approved");
+  assert.equal(legacy.approved_by, "legacy");
+  assert.equal(legacy.approved_via, "legacy");
+  assert.ok(legacy.approved_at);
+  const recorded = db.prepare("SELECT approved_at, approved_by, approved_via FROM posts WHERE id = 2").get() as {
+    approved_at: string;
+    approved_by: string;
+    approved_via: string | null;
+  };
+  assert.equal(recorded.approved_by, "Lance Faucheux");
+  assert.equal(recorded.approved_at, keptAt);
+  assert.equal(recorded.approved_via, null);
+  const scheduled = db.prepare("SELECT approved_by, approved_via FROM posts WHERE id = 3").get() as {
+    approved_by: string | null;
+    approved_via: string | null;
+  };
+  assert.equal(scheduled.approved_by, null);
+  assert.equal(scheduled.approved_via, null);
+
+  const asGatePost = (row: Record<string, unknown>) => ({
+    id: Number(row.id),
+    dealershipId: Number(row.dealership_id),
+    status: String(row.status),
+    vehicleInfo: row.vehicle_info as string,
+    caption: row.caption as string,
+    scheduledFor: row.scheduled_for as string,
+    approvedAt: row.approved_at as string | null,
+    approvedBy: row.approved_by as string | null,
+    approvedVia: row.approved_via as string | null,
+    heldAt: null,
+    isEvergreen: null,
+  });
+  const now = new Date();
+  const legacyRow = db.prepare("SELECT * FROM posts WHERE id = 1").get() as Record<string, unknown>;
+  const keptRow = db.prepare("SELECT * FROM posts WHERE id = 2").get() as Record<string, unknown>;
+  const duePosts = selectPublishablePosts(
+    [asGatePost(legacyRow), asGatePost(keptRow)],
+    now,
+  ).filter((post) => !pollerSkipsPost(post, now));
+  assert.deepEqual(duePosts.map((post) => post.id).sort(), [1, 2]);
+
+  const stamped = legacy.approved_at;
+  applyBotTokenMigration(db);
+  const again = db.prepare("SELECT approved_at, approved_by, approved_via FROM posts WHERE id = 1").get() as {
+    approved_at: string;
+    approved_by: string;
+    approved_via: string;
+  };
+  assert.equal(again.approved_at, stamped);
+  assert.equal(again.approved_by, "legacy");
+  assert.equal(again.approved_via, "legacy");
   db.close();
 });
 
@@ -374,6 +475,40 @@ test("bot token auth, scopes, approval, revocation, PIN, and IMPORT_TOKEN", asyn
   assert.equal(botAdmin.status, 403);
   const pause = await request(port, "POST", "/api/engine/pause", { headers: bearer(newPosty) });
   assert.equal(pause.status, 403);
+
+  const dueAt = new Date(Date.now() - 20 * 60 * 1000).toISOString();
+  for (const [label, bodyFor] of [
+    ["ids", (id: number) => ({ ids: [id] })],
+    ["id", (id: number) => ({ id })],
+  ] as const) {
+    const created = makePost(`ZZ Posty Dashboard ${label}`, {
+      status: "held",
+      heldAt: new Date().toISOString(),
+      heldReason: "waiting on Posty",
+      statusBeforeHold: "scheduled",
+    });
+    const scheduled = await request(port, "PATCH", `/api/posts/${created.id}`, {
+      headers: pinHeaders,
+      body: { scheduledFor: dueAt },
+    });
+    assert.equal(scheduled.status, 200, scheduled.text);
+    const released = await request(port, "POST", `/api/posts/${created.id}/release-hold`, { headers: pinHeaders });
+    assert.equal(released.status, 200, released.text);
+    assert.notEqual(released.json.status, "held");
+    const approved = await request(port, "POST", "/api/posts/approve-publish", {
+      headers: pinHeaders,
+      body: bodyFor(created.id),
+    });
+    assert.equal(approved.status, 200, approved.text);
+    assert.equal(approved.json.successful[0].status, "approved");
+    assert.equal(approved.json.successful[0].approvedBy, "admin");
+    assert.equal(approved.json.successful[0].approvedVia, "admin");
+    assert.ok(approved.json.successful[0].approvedAt);
+    const fresh = storage.getPost(created.id);
+    assert.ok(fresh);
+    const pollerDue = selectPublishablePosts([fresh!], new Date()).filter((post) => !pollerSkipsPost(post));
+    assert.equal(pollerDue.length, 1, `${label} sequence was not publishable by the poller`);
+  }
 
   const stored = storage.getBotTokenByName("posty");
   assert.ok(stored);
