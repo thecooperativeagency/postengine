@@ -6,6 +6,7 @@ import {
   CalendarDays,
   Settings,
   Building2,
+  KeyRound,
 } from "lucide-react";
 import { Link, useLocation } from "wouter";
 import { useHashLocation } from "wouter/use-hash-location";
@@ -39,6 +40,7 @@ const fullNavItems = [
   { title: "Calendar", url: "/calendar", icon: CalendarDays },
   { title: "New Post", url: "/posts/new", icon: PlusCircle },
   { title: "Post Specs", url: "/settings", icon: Settings },
+  { title: "Bot tokens", url: "/bot-tokens", icon: KeyRound },
 ];
 
 function PostEngineLogo() {

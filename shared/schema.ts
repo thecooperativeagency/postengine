@@ -58,6 +58,8 @@ export const posts = sqliteTable(
     notes: text("notes"),
     approvedAt: text("approved_at"),
     approvedBy: text("approved_by"),
+    /** Who recorded the approval: "admin" for a PIN session, or the bot token name. */
+    approvedVia: text("approved_via"),
     heldAt: text("held_at"),
     heldReason: text("held_reason"),
     statusBeforeHold: text("status_before_hold"),
@@ -91,6 +93,7 @@ export const insertPostSchema = createInsertSchema(posts).omit({
   createdAt: true,
   approvedAt: true,
   approvedBy: true,
+  approvedVia: true,
   heldAt: true,
   heldReason: true,
   statusBeforeHold: true,
@@ -176,6 +179,30 @@ export const activityLog = sqliteTable("activity_log", {
 export const insertActivityLogSchema = createInsertSchema(activityLog).omit({ id: true, createdAt: true });
 export type InsertActivityLog = z.infer<typeof insertActivityLogSchema>;
 export type ActivityLog = typeof activityLog.$inferSelect;
+
+/** Per-bot API credentials. token_hash is SHA-256 hex. Plaintext is never stored. */
+export const botTokens = sqliteTable("bot_tokens", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  name: text("name").notNull().unique(),
+  scopes: text("scopes").notNull(),
+  tokenHash: text("token_hash").notNull().unique(),
+  createdAt: text("created_at").notNull(),
+  lastUsedAt: text("last_used_at"),
+  revokedAt: text("revoked_at"),
+});
+
+export type BotToken = typeof botTokens.$inferSelect;
+
+/** Approve, reject, publish, and schedule changes. */
+export const auditLog = sqliteTable("audit_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  actor: text("actor").notNull(),
+  postId: integer("post_id"),
+  action: text("action").notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export type AuditLogEntry = typeof auditLog.$inferSelect;
 
 // Shared engine modules
 export const engineModules = sqliteTable("engine_modules", {
