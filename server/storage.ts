@@ -113,6 +113,11 @@ export function reopenDatabase(): void {
   db = drizzle(sqlite);
 }
 
+/** Run post updates and activity rows in one SQLite write transaction. */
+export function withWriteTransaction<T>(fn: () => T): T {
+  return sqlite.transaction(fn)();
+}
+
 export function postCountsByStatus(): Record<string, number> {
   const rows = sqlite.prepare(
     "select status, count(*) as n from posts group by status",
