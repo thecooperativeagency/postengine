@@ -1,11 +1,16 @@
 import { applyMissedSlotReschedule, missedSlotMoveLogDetails } from "./missed-slot";
 import { storage } from "./storage";
 
-/** Move missed scheduled/approved posts to the next open store slot. Never expires rows and never touches held rows. */
+/**
+ * Move missed evergreen posts to the next open store slot.
+ * Dated posts whose occasion has passed, or whose next slot would pass it, expire instead.
+ * Held rows are left untouched.
+ */
 export function runMissedSlotReschedule(now = new Date()) {
   const posts = storage.getPosts();
   const plan = applyMissedSlotReschedule(posts, now);
   const movedIds: number[] = [];
+  const expiredIds: number[] = [];
   const moves: Array<{
     id: number;
     dealershipId: number;
@@ -15,6 +20,43 @@ export function runMissedSlotReschedule(now = new Date()) {
     fromChicago: string | null;
     toChicago: string | null;
   }> = [];
+  const expirations: Array<{
+    id: number;
+    dealershipId: number;
+    status: string;
+    reason: string;
+    occasionDate: string | null;
+  }> = [];
+
+  for (const expiration of plan.expirations) {
+    const current = storage.getPost(expiration.id);
+    if (!current) continue;
+    if (current.isEvergreen) continue;
+    if (current.status === "held" || current.heldAt) continue;
+    if (current.status !== "scheduled" && current.status !== "approved") continue;
+    if (current.publishedAt) continue;
+    const saved = storage.updatePost(expiration.id, {
+      status: "expired",
+      expiredAt: now.toISOString(),
+      expiredReason: expiration.reason,
+      ...(current.occasionDate ? {} : expiration.occasionDate ? { occasionDate: expiration.occasionDate } : {}),
+    });
+    if (!saved) continue;
+    storage.logActivity({
+      postId: saved.id,
+      dealershipId: saved.dealershipId,
+      action: "expired",
+      details: `${expiration.reason}: ${saved.vehicleInfo || saved.postType || "post"}`,
+    });
+    expiredIds.push(saved.id);
+    expirations.push({
+      id: saved.id,
+      dealershipId: saved.dealershipId,
+      status: current.status,
+      reason: expiration.reason,
+      occasionDate: saved.occasionDate ?? null,
+    });
+  }
 
   for (const move of plan.moves) {
     const current = storage.getPost(move.id);
@@ -26,6 +68,7 @@ export function runMissedSlotReschedule(now = new Date()) {
       scheduledFor: move.to,
       rescheduledFrom: move.from,
       rescheduledAt: now.toISOString(),
+      ...(current.occasionDate || !move.post.occasionDate ? {} : { occasionDate: move.post.occasionDate }),
     });
     if (!saved) continue;
     const details = missedSlotMoveLogDetails(move.from, move.to);
@@ -47,7 +90,7 @@ export function runMissedSlotReschedule(now = new Date()) {
     });
   }
 
-  return { movedIds, moves };
+  return { movedIds, moves, expiredIds, expirations };
 }
 
 export function startMissedSlotRescheduler() {
@@ -61,6 +104,12 @@ export function startMissedSlotRescheduler() {
         console.log(
           `[Queue] Rescheduled ${result.moves.length} missed post(s) to the next open store slot: ${summary}`,
         );
+      }
+      if (result.expirations.length > 0) {
+        const summary = result.expirations
+          .map((expiration) => `#${expiration.id} ${expiration.reason}`)
+          .join("; ");
+        console.log(`[Queue] Expired ${result.expirations.length} dated post(s) past their occasion: ${summary}`);
       }
     } catch (error) {
       console.error("[Queue] Missed-slot reschedule failed:", error);

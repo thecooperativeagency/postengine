@@ -63,6 +63,12 @@ export const posts = sqliteTable(
     statusBeforeHold: text("status_before_hold"),
     expiredAt: text("expired_at"),
     expiredReason: text("expired_reason"),
+    /** Chicago calendar day (YYYY-MM-DD) the post is tied to. Null for evergreen copy. */
+    occasionDate: text("occasion_date"),
+    /** Hard timestamp after which a dated post must not roll forward or publish. */
+    expiresAt: text("expires_at"),
+    /** Manual override. True keeps missed-slot rolling even when the copy looks dated. */
+    isEvergreen: integer("is_evergreen", { mode: "boolean" }),
     /** When true, a restored scheduled post stays out of the automatic expiry sweep. */
     scheduleExpiryExempt: integer("schedule_expiry_exempt", { mode: "boolean" }).notNull().default(false),
     rescheduledFrom: text("rescheduled_from"),
@@ -98,6 +104,9 @@ export const insertPostSchema = createInsertSchema(posts).omit({
   igUserTags: z.string().nullable().optional(),
   captionTiktok: z.string().nullable().optional(),
   tiktokSettings: z.string().nullable().optional(),
+  occasionDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).nullable().optional(),
+  expiresAt: z.string().nullable().optional(),
+  isEvergreen: z.boolean().nullable().optional(),
 });
 export type InsertPost = z.infer<typeof insertPostSchema>;
 export type Post = typeof posts.$inferSelect;

@@ -1,4 +1,5 @@
 import { validateTikTokPost, postTargetsTikTok } from "@shared/tiktok";
+import { DATED_PUBLISH_BLOCK_REASON, datedApprovalDecision, datedOccasionPassed } from "./dated-post";
 import { findRecentVehicleDuplicate, recentVehicleBlockReason } from "./post-dedup";
 import { accountIdFor, storeTikTokDefaults } from "./zernio-accounts";
 
@@ -36,6 +37,9 @@ export type PublishGatePost = {
   publishResults?: string | null;
   expiredAt?: string | null;
   expiredReason?: string | null;
+  occasionDate?: string | null;
+  expiresAt?: string | null;
+  isEvergreen?: boolean | null;
   scheduleExpiryExempt?: boolean | null;
   rescheduledFrom?: string | null;
   rescheduledAt?: string | null;
@@ -163,6 +167,9 @@ export function evaluatePublishGate(
   if (post.status !== "approved") {
     return { ok: false, reason: `Post status ${post.status} is not approved` };
   }
+  if (datedOccasionPassed(post, now)) {
+    return { ok: false, reason: DATED_PUBLISH_BLOCK_REASON };
+  }
   const approvedAt = post.approvedAt?.trim();
   const approvedBy = post.approvedBy?.trim();
   if (!approvedAt || !approvedBy) {
@@ -238,6 +245,7 @@ export function selectPublishablePosts<T extends PublishGatePost>(
   windowMs = publishOverdueWindowMs(),
 ): T[] {
   return posts.filter((post) => {
+    if (post.status === "expired") return false;
     if (!evaluatePublishGate(post, now, windowMs).ok) return false;
     if (!post.publishBackoffUntil) return true;
     const backoffDate = new Date(post.publishBackoffUntil);
@@ -481,7 +489,9 @@ export function evaluateApproveForPublish(
   if (post.status === "published" || post.status === "rejected") {
     return { ok: false, reason: `Cannot approve a ${post.status} post` };
   }
-  if (post.status === "expired") {
+  const datedApproval = datedApprovalDecision(post, now);
+  if (datedApproval) return datedApproval;
+  if (post.status === "expired" && post.isEvergreen !== true) {
     return { ok: false, reason: "Restore this expired post before approving it for publish" };
   }
   const idem = evaluatePublishIdempotency(post);
