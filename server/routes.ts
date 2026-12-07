@@ -49,7 +49,6 @@ import { publishPost, validateTikTokWithZernio, getTikTokCreatorInfo } from "./z
 import { accountIdFor, zernioMappingStatus } from "./zernio-accounts";
 import { readHoldRequest, holdPatchIfRequested } from "./post-hold";
 import { normalizeTikTokForStorage, tiktokWriteErrors } from "./tiktok-posts";
-import { isTikTokCreateHold } from "@shared/tiktok";
 import { sendApprovalRequest, sendWeeklySummary } from "./telegram-notify";
 import { composePostContent } from "./post-composer";
 import {
@@ -61,6 +60,7 @@ import { findRecentVehicleDuplicate, recentVehicleBlockReason } from "./post-ded
 import { hostUploadedMedia, inferPostMediaType } from "./media-upload";
 import { SPECIALS_SOURCES, syncTalkingPointsFromSpecials } from "./specials-talking-sync";
 import { IgFieldError, normalizeIgFieldsForStorage, presentIgFields } from "@shared/ig-mentions";
+import { preserveExactCaptionEdit } from "./post-sanitizer";
 
 const ARCHIVE_REQUIRED_STATUSES = new Set(["scheduled", "approved", "published"]);
 const PUBLISH_GATE_PATCH_FIELDS = new Set([
@@ -310,6 +310,43 @@ export function filterPostsForApi<T extends { status: string }>(
   return postsList.filter((post) => !DEFAULT_HIDDEN_POST_STATUSES.has(post.status));
 }
 
+type ReviewQueuePost = {
+  id: number;
+  status: string;
+  dealershipId: number;
+  scheduledFor?: string | null;
+};
+
+/** Review Queue membership. Held posts from every store are included and sorted first. Rejected posts stay out. Does not decide what may publish. */
+export function selectReviewQueuePosts<T extends ReviewQueuePost>(
+  posts: T[],
+  dealershipId?: number,
+): T[] {
+  const active = posts.filter((post) => {
+    if (post.status === "rejected") return false;
+    if (post.status !== "held" && !isActiveQueuePost(post)) return false;
+    if (dealershipId && post.dealershipId !== dealershipId) return false;
+    return true;
+  });
+  active.sort((a, b) => {
+    const heldRank = Number(a.status !== "held") - Number(b.status !== "held");
+    if (heldRank !== 0) return heldRank;
+    return String(a.scheduledFor || "").localeCompare(String(b.scheduledFor || "")) || a.id - b.id;
+  });
+  return active;
+}
+
+export function dashboardStatsFromPosts(posts: { status: string }[]) {
+  return {
+    total: posts.length,
+    draft: posts.filter((post) => post.status === "draft").length,
+    queued: posts.filter((post) => post.status === "queued").length,
+    scheduled: posts.filter((post) => post.status === "scheduled").length,
+    published: posts.filter((post) => post.status === "published").length,
+    held: posts.filter((post) => post.status === "held").length,
+  };
+}
+
 export async function registerRoutes(server: Server, app: Express) {
   // ---- Dashboard auth ----
   app.get("/api/auth/config", (_req, res) => {
@@ -438,12 +475,7 @@ export async function registerRoutes(server: Server, app: Express) {
     runMissedSlotReschedule();
     const dealershipId = req.query.dealershipId ? Number(req.query.dealershipId) : undefined;
     const allVisible = storage.getPosts().filter((post) => dashboardCanSeeDealership(req, post.dealershipId));
-    const active = allVisible.filter((post) => {
-      if (!isActiveQueuePost(post) && !isTikTokCreateHold(post)) return false;
-      if (dealershipId && post.dealershipId !== dealershipId) return false;
-      return true;
-    });
-    active.sort((a, b) => String(a.scheduledFor || "").localeCompare(String(b.scheduledFor || "")) || a.id - b.id);
+    const active = selectReviewQueuePosts(allVisible, dealershipId);
     res.json({
       publishEnabled: publishEnabled(),
       posts: decoratePostsForQueue(active, allVisible),
@@ -559,7 +591,7 @@ export async function registerRoutes(server: Server, app: Express) {
       return res.status(404).json({ error: "Not found" });
     }
 
-    const body = { ...req.body };
+    const body = preserveExactCaptionEdit(existing, { ...req.body });
     const datedFields = readDatedPostFields(body);
     if (!datedFields.ok) return res.status(400).json({ error: datedFields.error });
     Object.assign(body, datedFields.patch);
@@ -1613,13 +1645,7 @@ export async function registerRoutes(server: Server, app: Express) {
     const allowed = new Set(dealerships.map((dealer) => dealer.id));
     const recentActivity = storage.getActivityLog(10).filter((row) => row.dealershipId == null || allowed.has(row.dealershipId));
     const allPosts = storage.getPosts().filter((post) => allowed.has(post.dealershipId));
-    const stats = {
-      total: allPosts.length,
-      draft: allPosts.filter((post) => post.status === "draft").length,
-      queued: allPosts.filter((post) => post.status === "queued").length,
-      scheduled: allPosts.filter((post) => post.status === "scheduled").length,
-      published: allPosts.filter((post) => post.status === "published").length,
-    };
+    const stats = dashboardStatsFromPosts(allPosts);
 
     // Posts per dealership
     const perDealership = dealerships.map(d => ({

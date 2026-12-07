@@ -416,8 +416,12 @@ function ReviewPostCard({
             <span className="text-sm font-medium truncate">{dealershipName}</span>
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
-            <Badge variant="outline" className="text-xs capitalize">
-              {post.status}
+            <Badge
+              variant={isHeld ? "default" : "outline"}
+              className="text-xs capitalize"
+              data-testid={`badge-queue-status-${post.id}`}
+            >
+              {isHeld ? "Awaiting approval" : post.status}
             </Badge>
             <Badge variant="secondary" className="text-xs capitalize">
               {post.postType}
@@ -426,6 +430,16 @@ function ReviewPostCard({
         </div>
 
         <PublishBlockReasons postId={post.id} reasons={post.publishBlockReasons} />
+
+        {isHeld && (
+          <div
+            className="rounded-md border border-orange-300/80 bg-orange-50 px-3 py-2 text-xs text-orange-950 dark:border-orange-900/60 dark:bg-orange-950/40 dark:text-orange-100"
+            data-testid={`hold-reason-${post.id}`}
+          >
+            <p className="font-medium">Awaiting approval</p>
+            <p className="mt-1">{post.heldReason?.trim() || "Held with no reason recorded"}</p>
+          </div>
+        )}
 
         {post.vehicleInfo && (
           <p className="text-sm font-medium">{post.vehicleInfo}</p>
@@ -540,10 +554,28 @@ function ReviewPostCard({
           )}
         </div>
 
-        <div className="flex gap-2 pt-1">
-          {isHeld ? (
+        <div className="flex flex-wrap gap-2 pt-1">
           <Button
             size="sm"
+            onClick={onApprove}
+            disabled={
+              post.status === "approved"
+              || post.status === "held"
+              || Boolean(post.approveBlockReason)
+              || approvePending
+              || rewriteMutation.isPending
+            }
+            title={isHeld ? (post.approveBlockReason || "Release the hold before approving this post for publish") : undefined}
+            className="flex-1"
+            data-testid={`button-approve-${post.id}`}
+          >
+            <CheckCircle2 className="h-3.5 w-3.5 mr-1" />
+            {post.status === "approved" ? "Approved" : "Approve"}
+          </Button>
+          {isHeld && (
+          <Button
+            size="sm"
+            variant="outline"
             onClick={() => releaseHoldMutation.mutate(post.id)}
             disabled={releaseHoldMutation.isPending}
             className="flex-1"
@@ -551,22 +583,6 @@ function ReviewPostCard({
           >
             <Unlock className="h-3.5 w-3.5 mr-1" />
             Release hold
-          </Button>
-          ) : (
-          <Button
-            size="sm"
-            onClick={onApprove}
-            disabled={
-              post.status === "approved"
-              || Boolean(post.approveBlockReason)
-              || approvePending
-              || rewriteMutation.isPending
-            }
-            className="flex-1"
-            data-testid={`button-approve-${post.id}`}
-          >
-            <CheckCircle2 className="h-3.5 w-3.5 mr-1" />
-            {post.status === "approved" ? "Approved" : "Approve"}
           </Button>
           )}
           <Link href={`/posts/${post.id}`}>
@@ -587,6 +603,85 @@ function ReviewPostCard({
         </div>
       </CardContent>
     </Card>
+  );
+}
+
+function QueueCardGrid({
+  posts,
+  getDealershipName,
+  getDealershipColor,
+  selectedIds,
+  onToggleSelect,
+  onApprove,
+  onReject,
+  approvePending,
+  rejectPending,
+}: {
+  posts: QueuePost[];
+  getDealershipName: (id: number) => string;
+  getDealershipColor: (id: number) => string;
+  selectedIds: number[];
+  onToggleSelect: (id: number) => void;
+  onApprove: (id: number) => void;
+  onReject: (id: number) => void;
+  approvePending: boolean;
+  rejectPending: boolean;
+}) {
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+      {posts.map((post) => (
+        <ReviewPostCard
+          key={post.id}
+          post={post}
+          dealershipName={getDealershipName(post.dealershipId)}
+          dealershipColor={getDealershipColor(post.dealershipId)}
+          selected={selectedIds.includes(post.id)}
+          onToggleSelect={() => onToggleSelect(post.id)}
+          onApprove={() => onApprove(post.id)}
+          onReject={() => onReject(post.id)}
+          approvePending={approvePending}
+          rejectPending={rejectPending}
+        />
+      ))}
+    </div>
+  );
+}
+
+function QueueSections(props: {
+  posts: QueuePost[];
+  getDealershipName: (id: number) => string;
+  getDealershipColor: (id: number) => string;
+  selectedIds: number[];
+  onToggleSelect: (id: number) => void;
+  onApprove: (id: number) => void;
+  onReject: (id: number) => void;
+  approvePending: boolean;
+  rejectPending: boolean;
+}) {
+  const awaiting = props.posts.filter((post) => post.status === "held");
+  const review = props.posts.filter((post) => post.status !== "held");
+  return (
+    <div className="space-y-6">
+      {awaiting.length > 0 && (
+        <section className="space-y-3" data-testid="section-awaiting-approval">
+          <div>
+            <h2 className="text-sm font-medium">Awaiting approval</h2>
+            <p className="text-xs text-muted-foreground mt-0.5">
+              {awaiting.length} held {awaiting.length === 1 ? "post" : "posts"} across stores. Approve stays off until the hold is released. Reject removes the post from this queue.
+            </p>
+          </div>
+          <QueueCardGrid {...props} posts={awaiting} />
+        </section>
+      )}
+      {review.length > 0 && (
+        <section className="space-y-3" data-testid="section-review-queue">
+          {awaiting.length > 0 && (
+            <h2 className="text-sm font-medium">In review</h2>
+          )}
+          <QueueCardGrid {...props} posts={review} />
+        </section>
+      )}
+    </div>
   );
 }
 
@@ -689,7 +784,7 @@ export default function ReviewQueue({ dealershipFilter }: { dealershipFilter: nu
             Review Queue
           </h1>
           <p className="text-sm text-muted-foreground mt-0.5">
-            Approve marks a post approved for the publisher. It does not send the post. Each card lists why the gate would hold it.
+            Posts awaiting approval are listed first. Approve marks a post approved for the publisher. It does not send the post. A held post stays blocked until the hold is released.
           </p>
         </div>
         {selectedIds.length > 0 && (
@@ -722,22 +817,17 @@ export default function ReviewQueue({ dealershipFilter }: { dealershipFilter: nu
           </CardContent>
         </Card>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {posts.map((post) => (
-            <ReviewPostCard
-              key={post.id}
-              post={post}
-              dealershipName={getDealershipName(post.dealershipId)}
-              dealershipColor={getDealershipColor(post.dealershipId)}
-              selected={selectedIds.includes(post.id)}
-              onToggleSelect={() => toggleSelect(post.id)}
-              onApprove={() => approveMutation.mutate(post.id)}
-              onReject={() => rejectMutation.mutate(post.id)}
-              approvePending={approveMutation.isPending}
-              rejectPending={rejectMutation.isPending}
-            />
-          ))}
-        </div>
+        <QueueSections
+          posts={posts}
+          getDealershipName={getDealershipName}
+          getDealershipColor={getDealershipColor}
+          selectedIds={selectedIds}
+          onToggleSelect={toggleSelect}
+          onApprove={(id) => approveMutation.mutate(id)}
+          onReject={(id) => rejectMutation.mutate(id)}
+          approvePending={approveMutation.isPending}
+          rejectPending={rejectMutation.isPending}
+        />
       )}
     </div>
   );
