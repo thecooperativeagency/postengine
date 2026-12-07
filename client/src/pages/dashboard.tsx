@@ -12,6 +12,7 @@ import {
   Play,
   Pause,
   RefreshCw,
+  Hourglass,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -38,6 +39,7 @@ interface DashboardData {
     queued: number;
     scheduled: number;
     published: number;
+    held: number;
   };
   dealerships: (Dealership & {
     postCount: number;
@@ -63,6 +65,7 @@ const kpiItems = [
   { key: "draft" as const, label: "Drafts", icon: Edit3, color: "text-muted-foreground" },
   { key: "queued" as const, label: "Queued", icon: ClipboardCheck, color: "text-amber-500" },
   { key: "scheduled" as const, label: "Scheduled", icon: CalendarDays, color: "text-primary" },
+  { key: "held" as const, label: "Awaiting approval", icon: Hourglass, color: "text-orange-500" },
   { key: "published" as const, label: "Published", icon: CheckCircle2, color: "text-green-500" },
 ];
 
@@ -244,8 +247,8 @@ export default function Dashboard({ dealershipFilter }: { dealershipFilter: numb
   if (isLoading) {
     return (
       <PageShell>
-        <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
-          {Array.from({ length: 5 }).map((_, i) => (
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+          {Array.from({ length: 6 }).map((_, i) => (
             <Skeleton key={i} className="h-24 rounded-lg" />
           ))}
         </div>
@@ -413,7 +416,7 @@ export default function Dashboard({ dealershipFilter }: { dealershipFilter: numb
           <div className="text-xs text-muted-foreground space-y-1">
             <p>Status: {engineStatus?.paused ? "Paused" : engineStatus?.driveScan?.running ? "Fresh scan running in background" : "Ready for scans and approvals"}</p>
             <p>
-              Next stop: {data.stats.queued > 0 ? "review queued posts" : data.stats.draft > 0 ? "finish draft cleanup" : "run the next scan when new assets land"}
+              Next stop: {data.stats.held > 0 ? "review posts awaiting approval" : data.stats.queued > 0 ? "review queued posts" : data.stats.draft > 0 ? "finish draft cleanup" : "run the next scan when new assets land"}
             </p>
             <p>Limit: up to {MAX_GENERATE_WEEKS} weeks at a time.</p>
           </div>
@@ -480,20 +483,30 @@ export default function Dashboard({ dealershipFilter }: { dealershipFilter: numb
       </Card>
 
       {/* KPI Cards */}
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
-        {kpiItems.map(({ key, label, icon: Icon, color }) => (
-          <Card key={key} className="hover-elevate" data-testid={`card-kpi-${key}`}>
-            <CardContent className="p-4">
-              <div className="flex items-center justify-between">
-                <Icon className={`h-4 w-4 ${color}`} />
-                <span className="text-2xl font-semibold font-display">
-                  {data.stats[key]}
-                </span>
-              </div>
-              <p className="text-xs text-muted-foreground mt-1">{label}</p>
-            </CardContent>
-          </Card>
-        ))}
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+        {kpiItems.map(({ key, label, icon: Icon, color }) => {
+          const card = (
+            <Card className="hover-elevate h-full" data-testid={`card-kpi-${key}`}>
+              <CardContent className="p-4">
+                <div className="flex items-center justify-between">
+                  <Icon className={`h-4 w-4 ${color}`} />
+                  <span className="text-2xl font-semibold font-display">
+                    {data.stats[key]}
+                  </span>
+                </div>
+                <p className="text-xs text-muted-foreground mt-1">{label}</p>
+              </CardContent>
+            </Card>
+          );
+          if (key === "held") {
+            return (
+              <Link key={key} href="/queue" className="block" data-testid="link-kpi-held">
+                {card}
+              </Link>
+            );
+          }
+          return <div key={key}>{card}</div>;
+        })}
       </div>
 
       {/* Account Cards + Activity */}
