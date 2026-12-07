@@ -1,16 +1,13 @@
 import { resolveTikTokCaption } from "@shared/tiktok";
-import { cleanText, stripHashtagLines, joinParts } from "./post-sanitizer";
+import { cleanText, isCaptionExact, stripHashtagLines, joinParts } from "./post-sanitizer";
+
+export { isCaptionExact };
 
 export interface ComposedPostContent {
   instagram: string;
   facebook: string;
   googlebusiness: string;
   tiktok: string;
-}
-
-export function isCaptionExact(post: { captionExact?: unknown; caption_exact?: unknown } | null | undefined): boolean {
-  const value = post?.captionExact ?? post?.caption_exact;
-  return value === true || value === 1 || value === "1" || value === "true";
 }
 
 function rawCaption(value: unknown, fallback = ""): string {

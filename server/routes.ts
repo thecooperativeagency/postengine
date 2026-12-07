@@ -60,6 +60,7 @@ import { findRecentVehicleDuplicate, recentVehicleBlockReason } from "./post-ded
 import { hostUploadedMedia, inferPostMediaType } from "./media-upload";
 import { SPECIALS_SOURCES, syncTalkingPointsFromSpecials } from "./specials-talking-sync";
 import { IgFieldError, normalizeIgFieldsForStorage, presentIgFields } from "@shared/ig-mentions";
+import { preserveExactCaptionEdit } from "./post-sanitizer";
 
 const ARCHIVE_REQUIRED_STATUSES = new Set(["scheduled", "approved", "published"]);
 const PUBLISH_GATE_PATCH_FIELDS = new Set([
@@ -590,7 +591,7 @@ export async function registerRoutes(server: Server, app: Express) {
       return res.status(404).json({ error: "Not found" });
     }
 
-    const body = { ...req.body };
+    const body = preserveExactCaptionEdit(existing, { ...req.body });
     const datedFields = readDatedPostFields(body);
     if (!datedFields.ok) return res.status(400).json({ error: datedFields.error });
     Object.assign(body, datedFields.patch);

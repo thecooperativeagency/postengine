@@ -45,7 +45,7 @@ import { eq, desc, and, sql } from "drizzle-orm";
 import { copyFileSync, existsSync, mkdirSync } from "fs";
 import { homedir } from "os";
 import path from "path";
-import { sanitizeLegacyCaption } from "./post-sanitizer";
+import { legacyCaptionBootPatch } from "./post-sanitizer";
 import { applyDatedPostColumnMigration } from "./post-column-migration";
 
 function resolveDatabasePath() {
@@ -988,25 +988,11 @@ export class DatabaseStorage implements IStorage {
     for (const post of dirtyPosts) {
       const dealer = dealerMap.get(post.dealershipId);
       const ctas = [dealer?.instagramCta, dealer?.facebookCta, dealer?.gmbCta, post.ctaBlock];
-      const cleanedCaption = sanitizeLegacyCaption(post.caption, ctas);
-      const cleanedFacebook = sanitizeLegacyCaption((post as any).captionFacebook, ctas);
-      const cleanedGmb = sanitizeLegacyCaption((post as any).captionGmb, ctas);
-
-      const shouldUpdate =
-        post.hashtags !== null ||
-        cleanedCaption !== (post.caption || "") ||
-        cleanedFacebook !== (((post as any).captionFacebook as string | null) || "") ||
-        cleanedGmb !== (((post as any).captionGmb as string | null) || "");
-
-      if (!shouldUpdate) continue;
+      const patch = legacyCaptionBootPatch(post, ctas);
+      if (!patch) continue;
 
       db.update(posts)
-        .set({
-          caption: cleanedCaption,
-          captionFacebook: cleanedFacebook,
-          captionGmb: cleanedGmb,
-          hashtags: null,
-        })
+        .set(patch)
         .where(eq(posts.id, post.id))
         .run();
     }
