@@ -1,3 +1,4 @@
+import { accessConfig } from "./access-jwt";
 import type { Express } from "express";
 import { spawn } from "child_process";
 import fs from "fs";
@@ -317,12 +318,13 @@ export async function registerRoutes(server: Server, app: Express) {
       enabled: isDashboardProtectionEnabled(),
       headerName: "X-Dashboard-Password",
       authMode: "pin",
+      access: accessConfig().enabled,
       appName: "ENGINE",
     });
   });
 
   app.post("/api/auth/check", (req, res) => {
-    checkDashboardPin(req, res);
+    void checkDashboardPin(req, res);
   });
 
   // ---- Dealerships ----

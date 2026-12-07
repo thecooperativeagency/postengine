@@ -58,7 +58,15 @@ app.use(PUBLIC_MEDIA_ROUTE_PREFIX, (req, res, next) => {
   fs.mkdirSync(dir, { recursive: true });
   express.static(dir, { index: false, dotfiles: "deny", fallthrough: false })(req, res, next);
 });
-app.use(requireDashboardPassword);
+// Hub link target. Cloudflare Access guards this one path, so a visit here signs the owner in
+// (CF_Authorization cookie) and the dashboard then skips the PIN. Everyone else is unaffected.
+app.get("/sso", (_req, res) => {
+  res.set("Cache-Control", "no-store");
+  res.redirect(302, "/");
+});
+app.use((req, res, next) => {
+  requireDashboardPassword(req, res, next).catch(next);
+});
 
 export function log(message: string, source = "express") {
   const formattedTime = new Date().toLocaleTimeString("en-US", {
