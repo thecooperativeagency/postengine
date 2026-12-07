@@ -106,6 +106,24 @@ function DashboardAccessGate({ onAuthenticated }: { onAuthenticated: () => void 
           }
         }
 
+        // Signed in through the hub's Cloudflare Access login? The server accepts that in place of a PIN.
+        if (config.access) try {
+          const accessRes = await fetch("/api/auth/check", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: "{}",
+          });
+          const access = accessRes.ok ? await accessRes.json() : null;
+          if (cancelled) return;
+          if (access?.ok && access.via === "access") {
+            onAuthenticated();
+            setState({ status: "ready" });
+            return;
+          }
+        } catch {
+          // Fall through to the PIN screen.
+        }
+
         setState({ status: "locked" });
       } catch (error) {
         if (cancelled) return;

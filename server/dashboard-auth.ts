@@ -1,6 +1,7 @@
 import type { Request, Response, NextFunction } from "express";
 import { randomBytes, scryptSync, timingSafeEqual } from "crypto";
 import { cronAuthorized } from "./auth";
+import { accessOwnerForRequest } from "./access-jwt";
 
 export const ENGINE_DASHBOARD_PASSWORD_ENV = "ENGINE_DASHBOARD_PASSWORD";
 export const DASHBOARD_PINS_JSON_ENV = "DASHBOARD_PINS_JSON";
@@ -279,18 +280,39 @@ function rejectPin(req: Request, res: Response) {
   return null;
 }
 
-export function requireDashboardPassword(req: Request, res: Response, next: NextFunction) {
+/**
+ * Owner signed in through the hub's Cloudflare Access login: full access, no PIN.
+ * Only used when no PIN was sent, so bots and managers behave exactly as before.
+ */
+async function applyAccessOwner(req: Request): Promise<boolean> {
+  if (readDashboardPassword(req)) return false;
+  const email = await accessOwnerForRequest(req);
+  if (!email) return false;
+  req.dashboardUser = { name: email, dealershipIds: null };
+  return true;
+}
+
+export async function requireDashboardPassword(req: Request, res: Response, next: NextFunction) {
   if (!req.path.startsWith("/api") || !isDashboardProtectionEnabled()) return next();
   if (PUBLIC_API_PATHS.has(req.path)) return next();
   if (CRON_SECRET_PATHS.has(req.path) && cronAuthorized(req)) return next();
+  if (await applyAccessOwner(req)) return next();
   const rejected = rejectPin(req, res);
   if (rejected) return;
   return next();
 }
 
-export function checkDashboardPin(req: Request, res: Response) {
+export async function checkDashboardPin(req: Request, res: Response) {
   if (!isDashboardProtectionEnabled()) {
     return res.json({ ok: true, enabled: false });
+  }
+  if (await applyAccessOwner(req)) {
+    console.log(dashboardLoginMessage(`${req.dashboardUser!.name} (Cloudflare Access)`));
+    return res.json({ ok: true, enabled: true, name: req.dashboardUser!.name, via: "access" });
+  }
+  // An empty probe (no PIN, no Access login) is not a failed guess; don't count it toward the lockout.
+  if (!readDashboardPassword(req)) {
+    return res.status(401).json({ ok: false, error: "Unauthorized", message: "Valid dashboard PIN required" });
   }
   const rejected = rejectPin(req, res);
   if (rejected) return;
