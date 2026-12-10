@@ -24,6 +24,7 @@ import {
   evaluatePublishIdempotency,
   formatChicagoYmd,
   isActiveQueuePost,
+  listPolicyFlagMessages,
   listPublishBlockReasons,
   shouldHoldPost,
   type HoldScope,
@@ -57,7 +58,8 @@ import {
   dashboardCanSeeDealership,
   isDashboardProtectionEnabled,
 } from "./dashboard-auth";
-import { findRecentVehicleDuplicate, recentVehicleBlockReason } from "./post-dedup";
+import { hydrateMediaHashes } from "./media-hash";
+import { mergePolicyFlagMessages } from "./post-dedup";
 import { hostUploadedMedia, inferPostMediaType } from "./media-upload";
 import { SPECIALS_SOURCES, syncTalkingPointsFromSpecials } from "./specials-talking-sync";
 import { IgFieldError, normalizeIgFieldsForStorage, presentIgFields } from "@shared/ig-mentions";
@@ -208,12 +210,7 @@ type BulkApproveDeps<TPost extends PostArchiveCandidate> = {
   updatePost(id: number, data: { status: "scheduled" }): TPost | undefined;
   logScheduled(post: TPost): void;
   archive(dealershipId: number, folderSource: string): boolean;
-  findDuplicate?(post: TPost): { id: number; vehicleInfo: string | null } | null;
 };
-
-function buildRecentDuplicateVehicleError(duplicate: { id: number; vehicleInfo: string | null }) {
-  return recentVehicleBlockReason(duplicate, "queue");
-}
 
 function decoratePostsForQueue<T extends PublishGatePost>(posts: T[], siblings: T[], now = new Date()) {
   return posts.map((post) => {
@@ -232,32 +229,9 @@ function decoratePostsForQueue<T extends PublishGatePost>(posts: T[], siblings: 
       ...presentIgFields(post),
       publishBlockReasons,
       approveBlockReason: approve.ok ? null : approve.reason,
+      policyFlagMessages: listPolicyFlagMessages(post, sameStore, now),
     };
   });
-}
-
-function findRecentDuplicateForPost(post: {
-  id: number;
-  dealershipId: number;
-  vehicleInfo: string | null;
-  status: string;
-  scheduledFor?: string | null;
-  publishedAt?: string | null;
-  createdAt?: string | null;
-  postType?: string | null;
-  folderSource?: string | null;
-}) {
-  const posts = storage.getPosts({ dealershipId: post.dealershipId });
-  const duplicate = findRecentVehicleDuplicate(post, posts);
-  if (!duplicate || duplicate.id == null) return null;
-  return { id: duplicate.id, vehicleInfo: duplicate.vehicleInfo ?? null };
-}
-
-function assertNoRecentVehicleDuplicateOrThrow(post: { id: number; dealershipId: number; vehicleInfo: string | null; status: string; scheduledFor?: string | null; publishedAt?: string | null; createdAt?: string | null }) {
-  const duplicate = findRecentDuplicateForPost(post);
-  if (duplicate) {
-    throw new Error(buildRecentDuplicateVehicleError(duplicate));
-  }
 }
 
 export function bulkApprovePosts<TPost extends PostArchiveCandidate>(ids: number[], deps: BulkApproveDeps<TPost>) {
@@ -277,12 +251,6 @@ export function bulkApprovePosts<TPost extends PostArchiveCandidate>(ids: number
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       failed.push({ id, error: message, folderSource: existing.folderSource || undefined });
-      continue;
-    }
-
-    const duplicate = deps.findDuplicate?.(existing);
-    if (duplicate) {
-      failed.push({ id, error: buildRecentDuplicateVehicleError(duplicate), folderSource: existing.folderSource || undefined });
       continue;
     }
 
@@ -439,7 +407,8 @@ export async function registerRoutes(server: Server, app: Express) {
     const dealershipId = req.query.dealershipId ? Number(req.query.dealershipId) : undefined;
     const allVisible = storage.getPosts().filter((post) => dashboardCanSeeDealership(req, post.dealershipId));
     const active = allVisible.filter((post) => {
-      if (!isActiveQueuePost(post) && !isTikTokCreateHold(post)) return false;
+      const photoHold = post.status === "held" && (post.heldReason || "").startsWith("Same photo");
+      if (!isActiveQueuePost(post) && !isTikTokCreateHold(post) && !photoHold) return false;
       if (dealershipId && post.dealershipId !== dealershipId) return false;
       return true;
     });
@@ -811,7 +780,6 @@ export async function registerRoutes(server: Server, app: Express) {
       },
       updatePost: (id, data) => storage.updatePost(id, data),
       archive: archiveFile,
-      findDuplicate: (post) => findRecentDuplicateForPost(post),
       logScheduled: (updated) => {
         storage.logActivity({
           postId: updated.id,
@@ -849,7 +817,6 @@ export async function registerRoutes(server: Server, app: Express) {
       if (post) {
         try {
           archivePostSourceOrThrow(post, "scheduled", archiveFile);
-          assertNoRecentVehicleDuplicateOrThrow(post);
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
@@ -950,7 +917,6 @@ export async function registerRoutes(server: Server, app: Express) {
 
     try {
       archivePostSourceOrThrow(post, "published", archiveFile);
-      assertNoRecentVehicleDuplicateOrThrow(post);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       return res.status(409).json({ error: message });
@@ -1075,8 +1041,9 @@ export async function registerRoutes(server: Server, app: Express) {
         failed.push({ id, error: "Post not found" });
         continue;
       }
-      const siblings = storage.getPosts({ dealershipId: existing.dealershipId });
-      const decision = evaluateApproveForPublish(existing, siblings, now);
+      const hydratedExisting = hydrateMediaHashes(existing);
+      const siblings = storage.getPosts({ dealershipId: existing.dealershipId }).map((row) => hydrateMediaHashes(row).post);
+      const decision = evaluateApproveForPublish(hydratedExisting.post, siblings, now);
       if (!decision.ok) {
         failed.push({ id, error: decision.reason });
         continue;
@@ -1087,9 +1054,17 @@ export async function registerRoutes(server: Server, app: Express) {
         failed.push({ id, error: error instanceof Error ? error.message : String(error) });
         continue;
       }
+      const warnings = decision.warnings ?? [];
       const updated = storage.updatePost(id, {
         ...patch,
+        heldAt: null,
+        heldReason: null,
+        statusBeforeHold: null,
         ...(existing.status === "expired" ? { expiredAt: null, expiredReason: null } : {}),
+        ...(warnings.length > 0
+          ? { policyFlags: mergePolicyFlagMessages(existing.policyFlags, warnings, now.toISOString()) }
+          : {}),
+        ...(hydratedExisting.changed ? { mediaHashes: hydratedExisting.post.mediaHashes } : {}),
       } as any);
       if (!updated) {
         failed.push({ id, error: "Failed to update post" });
@@ -1101,6 +1076,14 @@ export async function registerRoutes(server: Server, app: Express) {
         action: "approved",
         details: `Publish approved by ${approvedBy}: ${updated.vehicleInfo || updated.postType}`,
       });
+      if (warnings.length > 0) {
+        storage.logActivity({
+          postId: updated.id,
+          dealershipId: updated.dealershipId,
+          action: "flagged",
+          details: warnings.join("; "),
+        });
+      }
       successful.push(updated);
     }
 

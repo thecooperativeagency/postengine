@@ -1,4 +1,5 @@
 import { applyMissedSlotReschedule, missedSlotMoveLogDetails } from "./missed-slot";
+import { mergePolicyFlagMessages } from "./post-dedup";
 import { storage } from "./storage";
 
 /**
@@ -87,6 +88,22 @@ export function runMissedSlotReschedule(now = new Date()) {
       to: saved.scheduledFor || move.to,
       fromChicago: move.fromChicago,
       toChicago: move.toChicago,
+    });
+  }
+
+  for (const flag of plan.flags) {
+    const current = storage.getPost(flag.id);
+    if (!current) continue;
+    if (current.status !== "approved") continue;
+    const policyFlags = mergePolicyFlagMessages(current.policyFlags, [flag.reason], now.toISOString());
+    if (policyFlags === (current.policyFlags || "[]")) continue;
+    const saved = storage.updatePost(flag.id, { policyFlags });
+    if (!saved) continue;
+    storage.logActivity({
+      postId: saved.id,
+      dealershipId: saved.dealershipId,
+      action: "flagged",
+      details: `${flag.reason}: ${saved.vehicleInfo || saved.postType || "post"}`,
     });
   }
 

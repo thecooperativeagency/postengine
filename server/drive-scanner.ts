@@ -8,7 +8,7 @@
 import { storage, isDuplicateFolderSourceError } from "./storage";
 import { downloadDriveFileSync, listDrivePageSync, moveDriveFileSync, serviceAccountCanSign } from "./drive-api";
 import { generateCaption } from "./caption-writer";
-import { hostImage } from "./media-host";
+import { hostImageWithHash } from "./media-host";
 import fs from "fs";
 import path from "path";
 import {
@@ -16,7 +16,7 @@ import {
   inferModelKeyFromText,
   isGenericMediaName,
 } from "./asset-classifier";
-import { findRecentVehicleDuplicate } from "./post-dedup";
+import { photoDuplicateDisposition } from "./post-dedup";
 import {
   buildSeriesFolderSource,
   groupCustomerMediaSeries,
@@ -523,27 +523,42 @@ export function createQueuedDrivePost(
   post: Parameters<typeof storage.createPost>[0],
   context: { dealershipName: string; postType: string; folderSource: string },
 ): boolean {
-  const duplicate = findRecentVehicleDuplicate(
+  const disposition = photoDuplicateDisposition(
     {
       dealershipId: post.dealershipId,
       vehicleInfo: post.vehicleInfo ?? null,
       status: post.status || "queued",
       scheduledFor: post.scheduledFor ?? null,
       publishedAt: post.publishedAt ?? null,
-      postType: post.postType ?? context.postType,
-      folderSource: post.folderSource ?? context.folderSource,
+      createdAt: new Date().toISOString(),
+      mediaUrls: post.mediaUrls ?? null,
+      mediaHashes: (post as { mediaHashes?: string | null }).mediaHashes ?? null,
+      mediaType: post.mediaType ?? null,
     },
     storage.getPosts({ dealershipId: post.dealershipId }),
+    "automated",
   );
-  if (duplicate) {
-    console.warn(
-      `[DriveScanner] Skipping recent duplicate vehicle for ${context.dealershipName} / ${context.postType}: ${post.vehicleInfo} (matches post ${duplicate.id})`,
-    );
-    return false;
-  }
 
   try {
-    storage.createPost(post);
+    const created = storage.createPost(post);
+    if (disposition.action === "hold" && disposition.reason) {
+      const heldAt = new Date().toISOString();
+      storage.updatePost(created.id, {
+        status: "held",
+        heldAt,
+        heldReason: disposition.reason,
+        statusBeforeHold: post.status || "queued",
+      });
+      storage.logActivity({
+        postId: created.id,
+        dealershipId: created.dealershipId,
+        action: "held",
+        details: disposition.reason,
+      });
+      console.warn(
+        `[DriveScanner] Held duplicate photo for ${context.dealershipName} / ${context.postType}: ${disposition.reason}`,
+      );
+    }
     return true;
   } catch (error) {
     if (isDuplicateFolderSourceError(error)) {
@@ -724,12 +739,15 @@ export async function scanDriveFolders(weeks = 1): Promise<number> {
           const captionGMB = await generateCaption({ ...captionBase, platform: "googlebusiness", tone: "professional" });
 
           const hostedUrls: string[] = [];
+          const hostedHashes: Array<string | null> = [];
           for (const file of series.files) {
-            const publicUrl = await hostImage(file.id, file.name, file.mimeType || undefined);
+            const hosted = await hostImageWithHash(file.id, file.name, file.mimeType || undefined);
+            const isVideo = file.mimeType?.startsWith("video/") || /\.(mp4|mov|m4v|webm)$/i.test(file.name);
             hostedUrls.push(
-              publicUrl ||
+              hosted?.url ||
                 `https://drive.usercontent.google.com/download?id=${file.id}&export=download`,
             );
+            hostedHashes.push(isVideo ? null : hosted?.sha256 ?? null);
           }
 
           const scheduledFor = scheduleDates[i] || null;
@@ -747,6 +765,7 @@ export async function scanDriveFolders(weeks = 1): Promise<number> {
               hashtags: null,
               ctaBlock: instagramCta,
               mediaUrls: JSON.stringify(hostedUrls),
+              mediaHashes: JSON.stringify(hostedHashes),
               mediaType,
               platforms: rule.platforms,
               scheduledFor,
@@ -835,10 +854,12 @@ export async function scanDriveFolders(weeks = 1): Promise<number> {
         const captionGMB = await generateCaption({ ...captionBase, platform: "googlebusiness", tone: "professional" });
 
         // Upload media to GitHub for public hosting
-        const publicUrl = await hostImage(file.id, file.name, file.mimeType || undefined);
-        const mediaUrls = publicUrl
-          ? JSON.stringify([publicUrl])
+        const hosted = await hostImageWithHash(file.id, file.name, file.mimeType || undefined);
+        const isVideo = file.mimeType?.startsWith("video/") || /\.(mp4|mov|m4v|webm)$/i.test(file.name);
+        const mediaUrls = hosted?.url
+          ? JSON.stringify([hosted.url])
           : JSON.stringify([`https://drive.usercontent.google.com/download?id=${file.id}&export=download`]);
+        const mediaHashes = JSON.stringify([isVideo ? null : hosted?.sha256 ?? null]);
 
         const scheduledFor = scheduleDates[i] || null;
 
@@ -854,6 +875,7 @@ export async function scanDriveFolders(weeks = 1): Promise<number> {
             hashtags: null,
             ctaBlock: instagramCta,
             mediaUrls,
+            mediaHashes,
             mediaType: file.mimeType?.startsWith("video/") ? "video" : "image",
             platforms: rule.platforms,
             scheduledFor,

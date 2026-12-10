@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { sha256File } from "./media-hash";
 import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -59,7 +60,7 @@ export async function hostUploadedMedia(input: {
   filename: string;
   contentBase64: string;
   mimeType?: string;
-}): Promise<{ url: string; mediaType: "image" | "video"; filename: string; bytes: number }> {
+}): Promise<{ url: string; mediaType: "image" | "video"; filename: string; bytes: number; sha256: string | null }> {
   const safeName = sanitizeFilename(input.filename);
   const decoded = decodeDataPayload(input.contentBase64);
   const mimeType = input.mimeType || decoded.mimeType;
@@ -97,6 +98,7 @@ export async function hostUploadedMedia(input: {
       }
     }
 
+    const sha256 = kind === "image" ? sha256File(hostPath) : null;
     const url = await hostPublicMediaFile(hostPath, hostName);
     cleanupNormalizedImage(hostPath, tempPath);
 
@@ -105,6 +107,7 @@ export async function hostUploadedMedia(input: {
       mediaType: kind,
       filename: hostName,
       bytes: buffer.length,
+      sha256,
     };
   } finally {
     await rm(tempDir, { recursive: true, force: true }).catch(() => undefined);

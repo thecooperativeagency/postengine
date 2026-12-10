@@ -43,13 +43,14 @@ import {
 import { useToast } from "@/hooks/use-toast";
 import { useReleaseHold } from "@/lib/release-hold";
 import { apiRequest, queryClient } from "@/lib/queryClient";
-import { PublishBlockReasons } from "@/components/publish-block-reasons";
+import { PolicyFlags, PublishBlockReasons } from "@/components/publish-block-reasons";
 import type { Post, Dealership } from "@shared/schema";
 import { formatIgMentionLine } from "@shared/ig-mentions";
 
 type ListedPost = Post & {
   publishBlockReasons?: string[];
   approveBlockReason?: string | null;
+  policyFlagMessages?: string[];
 };
 
 type ApprovePublishResult = {
@@ -395,6 +396,7 @@ export default function Posts({ dealershipFilter }: { dealershipFilter: number |
                       )}
                     </div>
                     <PublishBlockReasons postId={post.id} reasons={post.publishBlockReasons} />
+                    <PolicyFlags postId={post.id} flags={post.policyFlagMessages} />
 
                     <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                       <span>Platforms</span>
@@ -465,6 +467,7 @@ export default function Posts({ dealershipFilter }: { dealershipFilter: number |
                         <div className="space-y-2">
                           <StatusBadge status={post.status} />
                           <PublishBlockReasons postId={post.id} reasons={post.publishBlockReasons} />
+                    <PolicyFlags postId={post.id} flags={post.policyFlagMessages} />
                         </div>
                       </TableCell>
                       <TableCell>

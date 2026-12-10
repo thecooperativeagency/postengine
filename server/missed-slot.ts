@@ -1,4 +1,9 @@
-import { resolveDatedDeadline, type DatedDeadline } from "./dated-post";
+import {
+  approvalOverridesDatedExpiry,
+  datedOccasionPassed,
+  resolveDatedDeadline,
+  type DatedDeadline,
+} from "./dated-post";
 import {
   CHICAGO_TZ,
   addUtcDays,
@@ -36,10 +41,18 @@ export type MissedSlotExpiration<T extends PublishGatePost = PublishGatePost> = 
   post: T;
 };
 
+export type MissedSlotFlag<T extends PublishGatePost = PublishGatePost> = {
+  id: number;
+  dealershipId: number;
+  reason: string;
+  post: T;
+};
+
 export type MissedSlotRescheduleResult<T extends PublishGatePost = PublishGatePost> = {
   posts: T[];
   moves: Array<MissedSlotMove<T>>;
   expirations: Array<MissedSlotExpiration<T>>;
+  flags: Array<MissedSlotFlag<T>>;
 };
 
 export function postOccupiesChicagoDay(post: PublishGatePost): string | null {
@@ -62,6 +75,13 @@ export function shouldRescheduleMissedPost(
   }
   if (!RESCHEDULE_STATUSES.has(post.status)) return false;
   if (post.publishedAt) return false;
+  if (post.status === "approved" && post.approvedAt?.trim() && post.approvedBy?.trim()) {
+    const deadline = resolveDatedDeadline(post, now);
+    const occasionStillAhead = Boolean(
+      deadline.dated && deadline.deadlineAt && now.getTime() < deadline.deadlineAt.getTime(),
+    );
+    if (!occasionStillAhead) return false;
+  }
   if (evaluatePublishIdempotency(post).zernioIds.length > 0) return false;
   if (!post.scheduledFor) return false;
   return slotPastApprovalWindow(post, now, windowMs);
@@ -110,6 +130,7 @@ export function missedSlotMoveLogDetails(from: string, to: string): string {
 function canExpireDatedPost(post: PublishGatePost): boolean {
   if (post.isEvergreen === true) return false;
   if (post.status === "held" || post.heldAt) return false;
+  if (post.status === "approved" && post.approvedAt?.trim() && post.approvedBy?.trim()) return false;
   if (post.status !== "scheduled" && post.status !== "approved") return false;
   if (post.publishedAt) return false;
   if (evaluatePublishIdempotency(post).zernioIds.length > 0) return false;
@@ -156,6 +177,7 @@ export function applyMissedSlotReschedule<T extends PublishGatePost>(
   const byId = new Map(posts.map((post) => [post.id, post]));
   const moves: Array<MissedSlotMove<T>> = [];
   const expirations: Array<MissedSlotExpiration<T>> = [];
+  const flags: Array<MissedSlotFlag<T>> = [];
   const expiredIds = new Set<number>();
 
   const expire = (post: T, reason: string, deadline: DatedDeadline) => {
@@ -203,6 +225,11 @@ export function applyMissedSlotReschedule<T extends PublishGatePost>(
     const deadline = resolveDatedDeadline(post, now);
     const blocked = rollCrossesDeadline(deadline, nextSlot);
     if (blocked) {
+      const approved = post.status === "approved" && Boolean(post.approvedAt?.trim()) && Boolean(post.approvedBy?.trim());
+      if (approved) {
+        if (currentDay) days.add(currentDay);
+        continue;
+      }
       expire(post, blocked, deadline);
       continue;
     }
@@ -223,9 +250,28 @@ export function applyMissedSlotReschedule<T extends PublishGatePost>(
     });
   }
 
+  for (const post of posts) {
+    if (expiredIds.has(post.id)) continue;
+    if (post.status !== "approved" || !post.approvedAt?.trim() || !post.approvedBy?.trim()) continue;
+    if (post.isEvergreen === true) continue;
+    if (!datedOccasionPassed(post, now)) continue;
+    if (approvalOverridesDatedExpiry(post, now)) continue;
+    const current = byId.get(post.id) ?? post;
+    const deadline = resolveDatedDeadline(current, now);
+    const reason = passedOccasionReason(deadline, now);
+    if (!reason) continue;
+    flags.push({
+      id: post.id,
+      dealershipId: post.dealershipId,
+      reason,
+      post: current,
+    });
+  }
+
   return {
     posts: posts.map((post) => byId.get(post.id) ?? post),
     moves,
     expirations,
+    flags,
   };
 }

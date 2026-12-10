@@ -87,7 +87,7 @@ test("an approved post inside the window can publish", () => {
   assert.deepEqual(evaluatePublishGate(approved, now), { ok: true, reason: "ok" });
 });
 
-test("an approved post that went overdue without a fresh approval is blocked", () => {
+test("an approved post that went overdue still publishes; the window does not override the approval", () => {
   const now = new Date("2026-11-06T19:00:00.000Z");
   const stale = post({
     id: 498,
@@ -97,9 +97,7 @@ test("an approved post that went overdue without a fresh approval is blocked", (
     approvedAt: "2026-11-06T15:00:00.000Z",
     approvedBy: "Lance",
   });
-  const decision = evaluatePublishGate(stale, now);
-  assert.equal(decision.ok, false);
-  assert.match(decision.reason, /re-approval is required/);
+  assert.deepEqual(evaluatePublishGate(stale, now), { ok: true, reason: "ok" });
 });
 
 test("re-approving an overdue post starts a new window", () => {

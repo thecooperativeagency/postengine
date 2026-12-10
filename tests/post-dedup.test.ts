@@ -1,273 +1,249 @@
 import { test } from "node:test";
 import * as assert from "node:assert/strict";
 
-import { findRecentVehicleDuplicate } from "../server/post-dedup";
+import {
+  findRecentPhotoDuplicate,
+  normalizeMediaUrl,
+  photoDuplicateDisposition,
+  samePhotoReason,
+} from "../server/post-dedup";
 
-test("findRecentVehicleDuplicate matches the same dealership and normalized vehicle info inside the cooldown window", () => {
-  const duplicate = findRecentVehicleDuplicate(
+const NOW = "2026-10-08T15:00:00.000Z";
+const HASH_A = "a".repeat(64);
+const HASH_B = "b".repeat(64);
+
+test("the same model with different photos is not a duplicate", () => {
+  const duplicate = findRecentPhotoDuplicate(
     {
-      id: 247,
-      dealershipId: 2,
-      vehicleInfo: "2026 BMW   M4 Competition",
+      id: 632,
+      dealershipId: 1,
+      vehicleInfo: "2026 BMW X3",
       status: "scheduled",
-      scheduledFor: "2026-07-01T15:00:00.000Z",
-      publishedAt: null,
-      createdAt: "2026-06-26T23:01:32.371Z",
+      mediaUrls: '["https://cdn.example.com/x3-new.jpg"]',
+      mediaHashes: JSON.stringify([HASH_A]),
+      scheduledFor: NOW,
     },
     [
       {
-        id: 216,
-        dealershipId: 2,
-        vehicleInfo: "2026 bmw m4 competition",
+        id: 597,
+        dealershipId: 1,
+        vehicleInfo: "2026 BMW X3",
         status: "published",
-        scheduledFor: "2026-06-17T15:00:00.000Z",
-        publishedAt: "2026-06-29T22:25:14.532Z",
-        createdAt: "2026-06-10T20:15:40.072Z",
+        mediaUrls: '["https://cdn.example.com/x3-old.jpg"]',
+        mediaHashes: JSON.stringify([HASH_B]),
+        publishedAt: "2026-10-01T15:00:00.000Z",
+        scheduledFor: "2026-10-01T15:00:00.000Z",
       },
     ],
+    NOW,
   );
-
-  assert.equal(duplicate?.id, 216);
+  assert.equal(duplicate, null);
 });
 
-test("findRecentVehicleDuplicate ignores posts outside the cooldown window", () => {
-  const duplicate = findRecentVehicleDuplicate(
+test("the same photo hash is blocked inside the window and names the post", () => {
+  const duplicate = findRecentPhotoDuplicate(
     {
-      id: 300,
-      dealershipId: 2,
-      vehicleInfo: "2026 bmw m4 competition",
+      id: 634,
+      dealershipId: 1,
+      vehicleInfo: "2026 BMW X3",
       status: "queued",
-      scheduledFor: null,
-      publishedAt: null,
-      createdAt: "2026-08-20T15:00:00.000Z",
+      mediaUrls: '["https://cdn.example.com/renamed.jpg"]',
+      mediaHashes: JSON.stringify([HASH_A]),
+      scheduledFor: NOW,
     },
     [
       {
-        id: 216,
-        dealershipId: 2,
-        vehicleInfo: "2026 bmw m4 competition",
+        id: 597,
+        dealershipId: 1,
+        vehicleInfo: "2026 BMW X1",
         status: "published",
-        scheduledFor: "2026-06-17T15:00:00.000Z",
-        publishedAt: "2026-06-29T22:25:14.532Z",
-        createdAt: "2026-06-10T20:15:40.072Z",
+        mediaUrls: '["https://cdn.example.com/original.jpg"]',
+        mediaHashes: JSON.stringify([HASH_A]),
+        publishedAt: "2026-10-02T15:00:00.000Z",
       },
     ],
+    NOW,
   );
-
-  assert.equal(duplicate, null);
+  assert.equal(duplicate?.id, 597);
+  assert.equal(samePhotoReason(duplicate!), "Same photo as post #597");
 });
 
-test("findRecentVehicleDuplicate ignores other dealerships and non-active statuses", () => {
-  const duplicate = findRecentVehicleDuplicate(
+test("the same photo URL is blocked when no hash is stored", () => {
+  const duplicate = findRecentPhotoDuplicate(
     {
-      id: 247,
+      id: 633,
       dealershipId: 2,
-      vehicleInfo: "2026 bmw m4 competition",
+      vehicleInfo: "X1",
       status: "scheduled",
-      scheduledFor: "2026-07-01T15:00:00.000Z",
-      publishedAt: null,
-      createdAt: "2026-06-26T23:01:32.371Z",
+      mediaUrls: '["https://Example.com/cars/x1.jpg?utm_source=drive"]',
+      scheduledFor: NOW,
     },
     [
       {
-        id: 1,
-        dealershipId: 3,
-        vehicleInfo: "2026 bmw m4 competition",
-        status: "published",
-        scheduledFor: "2026-06-29T15:00:00.000Z",
-        publishedAt: "2026-06-29T22:25:14.532Z",
-        createdAt: "2026-06-10T20:15:40.072Z",
-      },
-      {
-        id: 2,
+        id: 589,
         dealershipId: 2,
-        vehicleInfo: "2026 bmw m4 competition",
-        status: "rejected",
-        scheduledFor: "2026-06-29T15:00:00.000Z",
-        publishedAt: null,
-        createdAt: "2026-06-10T20:15:40.072Z",
+        vehicleInfo: "X1",
+        status: "published",
+        mediaUrls: '["https://example.com/cars/x1.jpg"]',
+        publishedAt: "2026-10-04T15:00:00.000Z",
       },
     ],
+    NOW,
   );
-
-  assert.equal(duplicate, null);
+  assert.equal(duplicate?.id, 589);
+  assert.equal(
+    normalizeMediaUrl("https://Example.com/cars/x1.jpg?utm_source=drive"),
+    normalizeMediaUrl("https://example.com/cars/x1.jpg"),
+  );
 });
 
-
-test("findRecentVehicleDuplicate does not collapse distinct non-photo vehicle names that only differ by a numeric trim token", () => {
-  const duplicate = findRecentVehicleDuplicate(
+test("a carousel that shares one image is blocked", () => {
+  const duplicate = findRecentPhotoDuplicate(
     {
       id: 700,
-      dealershipId: 2,
-      vehicleInfo: "Audi A4 Trim 2",
+      dealershipId: 3,
       status: "queued",
-      scheduledFor: "2026-07-01T15:00:00.000Z",
-      publishedAt: null,
-      createdAt: "2026-06-26T23:01:32.371Z",
+      mediaType: "carousel",
+      mediaUrls: JSON.stringify([
+        "https://cdn.example.com/slide-a.jpg",
+        "https://cdn.example.com/shared.jpg",
+        "https://cdn.example.com/slide-c.jpg",
+      ]),
+      scheduledFor: NOW,
     },
     [
       {
         id: 701,
-        dealershipId: 2,
-        vehicleInfo: "Audi A4 Trim 3",
-        status: "published",
-        scheduledFor: "2026-06-29T15:00:00.000Z",
-        publishedAt: "2026-06-29T22:25:14.532Z",
-        createdAt: "2026-06-10T20:15:40.072Z",
-      },
-    ],
-  );
-
-  assert.equal(duplicate, null);
-});
-
-test("findRecentVehicleDuplicate does not treat later reel cuts of the same car as duplicates", () => {
-  const duplicate = findRecentVehicleDuplicate(
-    {
-      id: 445,
-      dealershipId: 3,
-      vehicleInfo: "A6",
-      status: "scheduled",
-      postType: "Reels",
-      folderSource: "reels-ready/abr-a6-va",
-      scheduledFor: "2026-10-08T16:00:00.000Z",
-      publishedAt: null,
-      createdAt: "2026-10-06T13:36:53.420Z",
-    },
-    [
-      {
-        id: 449,
         dealershipId: 3,
-        vehicleInfo: "A6",
         status: "scheduled",
-        postType: "Reels",
-        folderSource: "reels-ready/abr-a6-vb",
-        scheduledFor: "2026-10-28T16:00:00.000Z",
-        publishedAt: null,
-        createdAt: "2026-10-06T13:36:54.463Z",
-      },
-    ],
-  );
-
-  assert.equal(duplicate, null);
-});
-
-test("publish mode ignores future scheduled posts of the same vehicle", () => {
-  const duplicate = findRecentVehicleDuplicate(
-    {
-      id: 445,
-      dealershipId: 3,
-      vehicleInfo: "A6",
-      status: "scheduled",
-      postType: "Reels",
-      folderSource: "reels-ready/abr-a6-va",
-      scheduledFor: "2026-10-08T16:00:00.000Z",
-      publishedAt: null,
-      createdAt: "2026-10-06T13:36:53.420Z",
-    },
-    [
-      {
-        id: 449,
-        dealershipId: 3,
-        vehicleInfo: "A6",
-        status: "scheduled",
-        postType: "Reels",
-        folderSource: "reels-ready/abr-a6-vb",
-        scheduledFor: "2026-10-28T16:00:00.000Z",
-        publishedAt: null,
-        createdAt: "2026-10-06T13:36:54.463Z",
-      },
-    ],
-    "2026-10-08T16:00:19.207Z",
-    "publish",
-  );
-
-  assert.equal(duplicate, null);
-});
-
-test("publish mode still blocks a still that already went live in the cooldown window", () => {
-  const duplicate = findRecentVehicleDuplicate(
-    {
-      id: 500,
-      dealershipId: 2,
-      vehicleInfo: "2026 BMW X5",
-      status: "scheduled",
-      postType: "New Cars",
-      scheduledFor: "2026-10-08T15:00:00.000Z",
-      publishedAt: null,
-      createdAt: "2026-10-01T15:00:00.000Z",
-    },
-    [
-      {
-        id: 499,
-        dealershipId: 2,
-        vehicleInfo: "2026 BMW X5",
-        status: "published",
-        postType: "New Cars",
+        mediaUrls: '["https://cdn.example.com/shared.jpg"]',
         scheduledFor: "2026-10-06T15:00:00.000Z",
-        publishedAt: "2026-10-06T15:00:40.000Z",
-        createdAt: "2026-09-30T15:00:00.000Z",
       },
     ],
-    "2026-10-08T15:00:00.000Z",
-    "publish",
+    NOW,
   );
-
-  assert.equal(duplicate?.id, 499);
+  assert.equal(duplicate?.id, 701);
 });
 
-test("a TikTok-only reel does not collide with an Instagram-only post of the same vehicle", () => {
-  const duplicate = findRecentVehicleDuplicate(
+test("the same photo outside the 21-day window is allowed", () => {
+  const duplicate = findRecentPhotoDuplicate(
     {
-      id: 900,
-      dealershipId: 3,
-      vehicleInfo: "2026 Audi Q5",
+      id: 800,
+      dealershipId: 1,
       status: "queued",
-      postType: "reels",
-      platforms: '["tiktok"]',
-      scheduledFor: "2026-07-02T15:00:00.000Z",
-      createdAt: "2026-07-01T15:00:00.000Z",
+      mediaUrls: '["https://cdn.example.com/old.jpg"]',
+      mediaHashes: JSON.stringify([HASH_A]),
+      scheduledFor: "2026-11-20T15:00:00.000Z",
     },
     [
       {
-        id: 800,
-        dealershipId: 3,
-        vehicleInfo: "2026 Audi Q5",
+        id: 100,
+        dealershipId: 1,
         status: "published",
-        postType: "reels",
-        platforms: ["instagram"],
-        scheduledFor: "2026-07-01T15:00:00.000Z",
-        publishedAt: "2026-07-01T16:00:00.000Z",
-        createdAt: "2026-06-28T15:00:00.000Z",
+        mediaUrls: '["https://cdn.example.com/old.jpg"]',
+        mediaHashes: JSON.stringify([HASH_A]),
+        publishedAt: "2026-10-01T15:00:00.000Z",
       },
     ],
+    "2026-11-20T15:00:00.000Z",
   );
   assert.equal(duplicate, null);
 });
 
-test("Instagram still collides with another Instagram post of the same vehicle", () => {
-  const duplicate = findRecentVehicleDuplicate(
+test("another store and a video do not count as the same photo", () => {
+  const otherStore = findRecentPhotoDuplicate(
     {
-      id: 901,
-      dealershipId: 3,
-      vehicleInfo: "2026 Audi Q5",
+      id: 1,
+      dealershipId: 1,
       status: "queued",
-      platforms: '["instagram"]',
-      scheduledFor: "2026-07-02T15:00:00.000Z",
-      createdAt: "2026-07-01T15:00:00.000Z",
+      mediaUrls: '["https://cdn.example.com/car.jpg"]',
+      scheduledFor: NOW,
     },
     [
       {
-        id: 801,
-        dealershipId: 3,
-        vehicleInfo: "2026 Audi Q5",
+        id: 2,
+        dealershipId: 9,
         status: "published",
-        platforms: '["instagram","facebook"]',
-        scheduledFor: "2026-07-01T15:00:00.000Z",
-        publishedAt: "2026-07-01T16:00:00.000Z",
-        createdAt: "2026-06-20T15:00:00.000Z",
+        mediaUrls: '["https://cdn.example.com/car.jpg"]',
+        publishedAt: NOW,
       },
     ],
+    NOW,
   );
-  assert.equal(duplicate?.id, 801);
+  const video = findRecentPhotoDuplicate(
+    {
+      id: 3,
+      dealershipId: 1,
+      status: "queued",
+      mediaType: "video",
+      mediaUrls: '["https://cdn.example.com/reel.mp4"]',
+      scheduledFor: NOW,
+    },
+    [
+      {
+        id: 4,
+        dealershipId: 1,
+        status: "published",
+        mediaType: "video",
+        mediaUrls: '["https://cdn.example.com/reel.mp4"]',
+        publishedAt: NOW,
+      },
+    ],
+    NOW,
+  );
+  assert.equal(otherStore, null);
+  assert.equal(video, null);
+});
+
+test("an approved post with a duplicate photo is flagged and an unapproved one is held", () => {
+  const sibling = {
+    id: 597,
+    dealershipId: 1,
+    status: "published",
+    mediaUrls: '["https://cdn.example.com/car.jpg"]',
+    publishedAt: "2026-10-02T15:00:00.000Z",
+  };
+  const approved = photoDuplicateDisposition(
+    {
+      id: 632,
+      dealershipId: 1,
+      status: "approved",
+      approvedAt: NOW,
+      approvedBy: "Lance",
+      mediaUrls: '["https://cdn.example.com/car.jpg"]',
+      scheduledFor: NOW,
+    },
+    [sibling],
+    "publish",
+    NOW,
+  );
+  const unapproved = photoDuplicateDisposition(
+    {
+      id: 633,
+      dealershipId: 1,
+      status: "queued",
+      mediaUrls: '["https://cdn.example.com/car.jpg"]',
+      scheduledFor: NOW,
+    },
+    [sibling],
+    "automated",
+    NOW,
+  );
+  const approval = photoDuplicateDisposition(
+    {
+      id: 634,
+      dealershipId: 1,
+      status: "scheduled",
+      mediaUrls: '["https://cdn.example.com/car.jpg"]',
+      scheduledFor: NOW,
+    },
+    [sibling],
+    "approval",
+    NOW,
+  );
+  assert.equal(approved.action, "flag");
+  assert.equal(approved.reason, "Same photo as post #597");
+  assert.equal(unapproved.action, "hold");
+  assert.equal(unapproved.duplicateId, 597);
+  assert.equal(approval.action, "flag");
 });

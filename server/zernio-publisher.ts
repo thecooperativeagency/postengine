@@ -17,7 +17,8 @@ import { DATED_PUBLISH_BLOCK_REASON, pollerSkipsPost } from "./dated-post";
 import { evaluatePublishGate, evaluatePublishIdempotency, selectPublishablePosts } from "./publish-gate";
 import { runMissedSlotReschedule } from "./missed-slot-reschedule";
 import { resolveBin } from "./local-bin";
-import { findRecentVehicleDuplicate, recentVehicleBlockReason } from "./post-dedup";
+import { hydrateMediaHashes } from "./media-hash";
+import { mergePolicyFlagMessages, photoDuplicateDisposition } from "./post-dedup";
 import {
   formatMusicNote,
   isMusicAutoBedEnabled,
@@ -319,28 +320,40 @@ async function publishPostUnlocked(postId: number): Promise<{ success: boolean; 
     return { success: false, results: { skipped: true, error: idem.reason, zernioIds: idem.zernioIds } };
   }
 
-  const duplicate = findRecentVehicleDuplicate(
-    post,
-    storage.getPosts({ dealershipId: post.dealershipId }),
-    undefined,
-    "publish",
-  );
-  if (duplicate) {
-    const blockedAt = new Date().toISOString();
-    const reason = recentVehicleBlockReason(duplicate, "publish");
+  const hydrated = hydrateMediaHashes(post);
+  const siblings = storage.getPosts({ dealershipId: post.dealershipId }).map((row) => hydrateMediaHashes(row).post);
+  const photo = photoDuplicateDisposition(hydrated.post, siblings, "publish");
+  if (hydrated.changed && hydrated.post.mediaHashes) {
+    storage.updatePost(postId, { mediaHashes: hydrated.post.mediaHashes });
+  }
+  if (photo.action === "hold" && photo.reason) {
+    const heldAt = new Date().toISOString();
     storage.updatePost(postId, {
-      status: "rejected",
-      lastPublishAttemptAt: blockedAt,
-      publishResults: JSON.stringify({ duplicateVehicle: { blocked: true, duplicatePostId: duplicate.id, blockedAt, reason } }),
-      notes: `${post.notes || ""}${post.notes ? "\n" : ""}[duplicate blocked ${blockedAt}] ${reason}`,
-    } as any);
+      status: "held",
+      heldAt,
+      heldReason: photo.reason,
+      statusBeforeHold: post.status,
+      policyFlags: mergePolicyFlagMessages(post.policyFlags, [photo.reason], heldAt, photo.duplicateId),
+    });
     storage.logActivity({
       postId,
       dealershipId: post.dealershipId,
-      action: "rejected",
-      details: reason,
+      action: "held",
+      details: photo.reason,
     });
-    return { success: false, results: { duplicateVehicle: { blocked: true, duplicatePostId: duplicate.id, reason } } };
+    return { success: false, results: { skipped: true, error: photo.reason, duplicatePostId: photo.duplicateId } };
+  }
+  if (photo.action === "flag" && photo.reason) {
+    const flaggedAt = new Date().toISOString();
+    storage.updatePost(postId, {
+      policyFlags: mergePolicyFlagMessages(post.policyFlags, [photo.reason], flaggedAt, photo.duplicateId),
+    });
+    storage.logActivity({
+      postId,
+      dealershipId: post.dealershipId,
+      action: "flagged",
+      details: photo.reason,
+    });
   }
 
   const accountMap = getAccountMap();

@@ -4,6 +4,7 @@ import * as assert from "node:assert/strict";
 import { filterPostsForApi } from "../server/routes";
 import { withPublishLock, resetPublishLocks } from "../server/publish-lock";
 import {
+  APPROVAL_WINDOW_OVERRIDE_NOTE,
   APPROVAL_WINDOW_REASON,
   buildApprovePublishPatch,
   chicagoTimeOfDay,
@@ -38,7 +39,7 @@ function post(overrides: Partial<PublishGatePost> & Pick<PublishGatePost, "id" |
   };
 }
 
-test("approve refuses held rows and does not publish", () => {
+test("approve overrides a hold and does not publish by itself", () => {
   const held = post({
     id: 450,
     dealershipId: 3,
@@ -47,13 +48,13 @@ test("approve refuses held rows and does not publish", () => {
     heldReason: "backlog hold",
   });
   const decision = evaluateApproveForPublish(held, [], NOW);
-  assert.equal(decision.ok, false);
-  assert.match(decision.reason, /hold/i);
+  assert.equal(decision.ok, true);
+  assert.match(decision.warnings?.join(" ") || "", /hold/i);
   assert.equal(held.status, "held");
   assert.equal(held.caption, "The X5 is in.");
 });
 
-test("approve refuses a slot past the 2-hour window and allows one still inside it", () => {
+test("approve allows a slot past the 2-hour window and records that the approval overrides it", () => {
   const late = post({
     id: 70,
     dealershipId: 2,
@@ -67,9 +68,9 @@ test("approve refuses a slot past the 2-hour window and allows one still inside 
     scheduledFor: new Date(NOW.getTime() - WINDOW_MS).toISOString(),
   });
   const lateDecision = evaluateApproveForPublish(late, [], NOW);
-  assert.equal(lateDecision.ok, false);
-  assert.equal(lateDecision.reason, APPROVAL_WINDOW_REASON);
-  assert.equal(evaluateApproveForPublish(inside, [], NOW).ok, true);
+  assert.equal(lateDecision.ok, true);
+  assert.ok(lateDecision.warnings?.includes(APPROVAL_WINDOW_OVERRIDE_NOTE));
+  assert.deepEqual(evaluateApproveForPublish(inside, [], NOW), { ok: true, reason: "ok" });
   assert.equal(late.status, "scheduled");
 });
 
@@ -86,12 +87,13 @@ test("approve refuses a post that already has a Zernio id", () => {
   assert.equal(sent.publishResults?.includes("zernio-81"), true);
 });
 
-test("approve refuses the same vehicle inside 21 days and allows an older one", () => {
+test("approve allows the same model with a new photo and flags a repeated photo", () => {
   const target = post({
     id: 800,
     dealershipId: 2,
     status: "scheduled",
     vehicleInfo: "2026 BMW X5",
+    mediaUrls: '["https://cdn.example.com/x5-new.jpg"]',
     scheduledFor: "2026-11-13T16:00:00.000Z",
   });
   const recent = post({
@@ -99,23 +101,21 @@ test("approve refuses the same vehicle inside 21 days and allows an older one", 
     dealershipId: 2,
     status: "published",
     vehicleInfo: "2026 bmw x5",
+    mediaUrls: '["https://cdn.example.com/x5-old.jpg"]',
     scheduledFor: "2026-10-24T16:00:00.000Z",
     publishedAt: "2026-10-24T16:00:00.000Z",
   });
-  const older = post({
-    id: 100,
-    dealershipId: 2,
-    status: "published",
-    vehicleInfo: "2026 bmw x5",
-    scheduledFor: "2026-10-01T16:00:00.000Z",
-    publishedAt: "2026-10-01T16:00:00.000Z",
+  const samePhoto = post({
+    ...target,
+    id: 801,
+    mediaUrls: '["https://cdn.example.com/x5-old.jpg"]',
   });
-  const blocked = evaluateApproveForPublish(target, [recent], NOW);
-  assert.equal(blocked.ok, false);
-  assert.match(blocked.reason, /recent post 216/);
-  assert.equal(evaluateApproveForPublish(target, [older], NOW).ok, true);
-  const reasons = listPublishBlockReasons(target, { now: NOW, siblings: [recent], publishEnabled: true });
-  assert.ok(reasons.includes(blocked.reason));
+  assert.deepEqual(evaluateApproveForPublish(target, [recent], NOW), { ok: true, reason: "ok" });
+  const flagged = evaluateApproveForPublish(samePhoto, [recent], NOW);
+  assert.equal(flagged.ok, true);
+  assert.ok(flagged.warnings?.some((warning) => warning.includes("Same photo as post #216")));
+  const reasons = listPublishBlockReasons(samePhoto, { now: NOW, siblings: [recent], publishEnabled: true });
+  assert.ok(reasons.some((reason) => reason.includes("Same photo as post #216")));
 });
 
 test("approve only marks the post approved and does not take the publish lock", async () => {
@@ -146,14 +146,6 @@ test("block reasons include the gate reason and the extra publisher checks", () 
     post({ id: 5, dealershipId: 1, status: "rejected" }),
     post({ id: 6, dealershipId: 1, status: "expired" }),
     post({
-      id: 7,
-      dealershipId: 1,
-      status: "approved",
-      approvedAt: "2026-11-01T16:00:00.000Z",
-      approvedBy: "Lance",
-      scheduledFor: PAST_SLOT,
-    }),
-    post({
       id: 8,
       dealershipId: 1,
       status: "scheduled",
@@ -167,9 +159,23 @@ test("block reasons include the gate reason and the extra publisher checks", () 
     assert.ok(reasons.includes(gate.reason), `${sample.id} missing ${gate.reason}`);
   }
 
-  const overdue = samples[7];
+  const overdue = samples.find((sample) => sample.id === 8)!;
   const overdueReasons = listPublishBlockReasons(overdue, { now: NOW, publishEnabled: true, siblings: [] });
   assert.ok(overdueReasons.includes(APPROVAL_WINDOW_REASON));
+
+  const approvedLate = post({
+    id: 7,
+    dealershipId: 1,
+    status: "approved",
+    approvedAt: "2026-11-01T16:00:00.000Z",
+    approvedBy: "Lance",
+    scheduledFor: PAST_SLOT,
+  });
+  assert.equal(evaluatePublishGate(approvedLate, NOW).ok, true);
+  assert.equal(
+    listPublishBlockReasons(approvedLate, { now: NOW, publishEnabled: true, siblings: [] }).includes(APPROVAL_WINDOW_REASON),
+    false,
+  );
 
   const due = post({
     id: 9,
@@ -278,7 +284,9 @@ test("missed posts are rescheduled, never expired, and held rows stay put", () =
   assert.equal(undated?.scheduledFor, null);
 
   const movedIds = result.moves.map((move) => move.id).sort((a, b) => a - b);
-  assert.deepEqual(movedIds, [451, 452, 496, 502]);
+  assert.deepEqual(movedIds, [451, 452, 496]);
+  assert.equal(result.posts.find((row) => row.id === 502)?.scheduledFor, PAST_SLOT);
+  assert.equal(shouldRescheduleMissedPost(approvedLate, NOW), false);
 
   const earliest = earliestRescheduleYmd(NOW);
   assert.equal(earliest, "2026-11-14");
@@ -295,11 +303,9 @@ test("missed posts are rescheduled, never expired, and held rows stay put", () =
   assert.match(missedSlotMoveLogDetails(moved451.from, moved451.to), /Nov 1/);
   assert.match(missedSlotMoveLogDetails(moved451.from, moved451.to), /Nov 15/);
 
-  const moved502 = result.moves.find((move) => move.id === 502)!;
   const moved452 = result.moves.find((move) => move.id === 452)!;
-  // Store 4 already has a published post on Nov 14. Same-slot ties sort by id, so 452 then 502.
+  // Store 4 already has a published post on Nov 14. The approved row stays on its slot.
   assert.equal(formatChicagoYmd(new Date(moved452.to)), "2026-11-15");
-  assert.equal(formatChicagoYmd(new Date(moved502.to)), "2026-11-16");
   assert.equal(result.posts.find((row) => row.id === 502)?.status, "approved");
   assert.equal(result.posts.find((row) => row.id === 502)?.approvedBy, "Lance");
   assert.equal(result.posts.find((row) => row.id === 452)?.status, "scheduled");

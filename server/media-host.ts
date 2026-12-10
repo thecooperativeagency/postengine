@@ -8,6 +8,7 @@
 
 import fs from "fs";
 import path from "path";
+import { sha256File } from "./media-hash";
 import { downloadDriveFileSync } from "./drive-api";
 import { cleanupNormalizedImage, normalizeImageForSocial } from "./image-normalizer";
 import { hostPublicMediaFile } from "./public-media";
@@ -106,7 +107,14 @@ async function uploadToGithub(localPath: string, filename: string): Promise<stri
  * Main function: given a Drive file ID and filename,
  * download and host on GitHub, return public URL.
  */
+export type HostedMedia = { url: string; sha256: string | null };
+
 export async function hostImage(fileId: string, filename: string, mimeType?: string): Promise<string | null> {
+  const hosted = await hostImageWithHash(fileId, filename, mimeType);
+  return hosted?.url ?? null;
+}
+
+export async function hostImageWithHash(fileId: string, filename: string, mimeType?: string): Promise<HostedMedia | null> {
   const isVideo = mimeType?.startsWith("video/") || /\.(mp4|mov|m4v|webm)$/i.test(filename);
 
   // Sanitize filename for GitHub
@@ -149,6 +157,7 @@ export async function hostImage(fileId: string, filename: string, mimeType?: str
   if (process.env.GITHUB_MEDIA_UPLOAD === "1") {
     url = await uploadToGithub(uploadPath, uploadName);
   }
+  const sha256 = sha256File(uploadPath);
   if (!url) {
     url = await hostPublicMediaFile(uploadPath, uploadName);
   }
@@ -157,5 +166,5 @@ export async function hostImage(fileId: string, filename: string, mimeType?: str
   cleanupNormalizedImage(uploadPath, tmpPath);
   try { fs.unlinkSync(tmpPath); } catch {}
 
-  return url;
+  return { url, sha256 };
 }

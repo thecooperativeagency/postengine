@@ -43,6 +43,7 @@ export type PostDatingFields = {
   vehicleInfo?: string | null;
   scheduledFor?: string | null;
   status?: string | null;
+  approvedAt?: string | null;
 };
 
 export type PostClassification = {
@@ -200,11 +201,27 @@ export function datedOccasionPassed(post: PostDatingFields, now = new Date()): b
   return Boolean(deadline.dated && deadline.deadlineAt && now.getTime() >= deadline.deadlineAt.getTime());
 }
 
-export function pollerSkipsPost(post: PostDatingFields, now = new Date()): boolean {
-  if (post.status === "expired") return true;
-  return datedOccasionPassed(post, now);
+/**
+ * A human approval recorded at or after the occasion deadline is an explicit
+ * decision to send the post anyway. An earlier approval does not.
+ */
+export function approvalOverridesDatedExpiry(post: PostDatingFields, now = new Date()): boolean {
+  const approvedAt = post.approvedAt?.trim();
+  if (!approvedAt) return false;
+  const approvedMs = Date.parse(approvedAt);
+  if (!Number.isFinite(approvedMs)) return false;
+  const deadline = resolveDatedDeadline(post, now);
+  if (!deadline.dated || !deadline.deadlineAt) return false;
+  return approvedMs >= deadline.deadlineAt.getTime();
 }
 
+export function pollerSkipsPost(post: PostDatingFields, now = new Date()): boolean {
+  if (post.status === "expired") return true;
+  if (!datedOccasionPassed(post, now)) return false;
+  return !approvalOverridesDatedExpiry(post, now);
+}
+
+/** Kept for callers that still want the old refusal. Approve-publish does not use it. */
 export function datedApprovalDecision(
   post: PostDatingFields,
   now = new Date(),

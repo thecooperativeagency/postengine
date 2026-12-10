@@ -32,7 +32,9 @@ test("a TikTok post held on create shows in the queue and cannot be approved unt
   assert.equal(held.status, "held");
   assert.equal(isActiveQueuePost(held), false);
   assert.equal(isTikTokCreateHold(held), true);
-  assert.equal(evaluateApproveForPublish(held, [], now).ok, false);
+  const heldDecision = evaluateApproveForPublish(held, [], now);
+  assert.equal(heldDecision.ok, true);
+  assert.match(heldDecision.warnings?.join(" ") || "", /hold/i);
 
   const released = { ...held, ...buildReleaseHoldPatch(held) };
   assert.equal(released.status, "queued");

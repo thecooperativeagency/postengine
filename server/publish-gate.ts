@@ -1,11 +1,22 @@
 import { validateTikTokPost, postTargetsTikTok } from "@shared/tiktok";
-import { DATED_PUBLISH_BLOCK_REASON, datedApprovalDecision, datedOccasionPassed } from "./dated-post";
-import { findRecentVehicleDuplicate, recentVehicleBlockReason } from "./post-dedup";
+import {
+  DATED_PUBLISH_BLOCK_REASON,
+  approvalOverridesDatedExpiry,
+  datedOccasionPassed,
+} from "./dated-post";
+import {
+  hasExplicitPublishApproval,
+  parsePolicyFlags,
+  photoDuplicateDisposition,
+} from "./post-dedup";
 import { accountIdFor, storeTikTokDefaults } from "./zernio-accounts";
 
 export const PUBLISH_OVERDUE_WINDOW_MS = 2 * 60 * 60 * 1000;
 export const CHICAGO_TZ = "America/Chicago";
 export const APPROVAL_WINDOW_REASON = "Scheduled time is past the approval window; re-approval is required";
+export const APPROVAL_WINDOW_OVERRIDE_NOTE = "Scheduled time is outside the usual publish window; this approval overrides that block";
+export const HOLD_OVERRIDE_NOTE = "Approval clears the hold";
+export const DATED_APPROVAL_OVERRIDE_NOTE = "Occasion already passed; this approval is after that date, so the post can publish";
 export const ACTIVE_QUEUE_STATUSES = ["queued", "scheduled", "approved"] as const;
 export const MISSED_SLOT_MIN_DAYS_OUT = 2;
 
@@ -43,6 +54,8 @@ export type PublishGatePost = {
   scheduleExpiryExempt?: boolean | null;
   rescheduledFrom?: string | null;
   rescheduledAt?: string | null;
+  mediaHashes?: string | null;
+  policyFlags?: string | null;
 };
 
 export type DealershipRef = {
@@ -53,6 +66,7 @@ export type DealershipRef = {
 export type PublishGateDecision = {
   ok: boolean;
   reason: string;
+  warnings?: string[];
 };
 
 export type HoldScope = "due" | "all_scheduled";
@@ -147,7 +161,7 @@ export function earliestRescheduleYmd(now = new Date()): string {
 export function evaluatePublishGate(
   post: PublishGatePost,
   now = new Date(),
-  windowMs = publishOverdueWindowMs(),
+  _windowMs = publishOverdueWindowMs(),
 ): PublishGateDecision {
   if (post.status === "held" || post.heldAt) {
     return { ok: false, reason: "Post is on hold" };
@@ -167,7 +181,7 @@ export function evaluatePublishGate(
   if (post.status !== "approved") {
     return { ok: false, reason: `Post status ${post.status} is not approved` };
   }
-  if (datedOccasionPassed(post, now)) {
+  if (datedOccasionPassed(post, now) && !approvalOverridesDatedExpiry(post, now)) {
     return { ok: false, reason: DATED_PUBLISH_BLOCK_REASON };
   }
   const approvedAt = post.approvedAt?.trim();
@@ -188,10 +202,6 @@ export function evaluatePublishGate(
   }
   if (scheduled > now) {
     return { ok: false, reason: "Post is not due yet" };
-  }
-  const effective = Math.max(scheduled.getTime(), approved.getTime());
-  if (now.getTime() - effective > windowMs) {
-    return { ok: false, reason: APPROVAL_WINDOW_REASON };
   }
   return { ok: true, reason: "ok" };
 }
@@ -483,16 +493,8 @@ export function evaluateApproveForPublish(
   now = new Date(),
   windowMs = publishOverdueWindowMs(),
 ): PublishGateDecision {
-  if (post.status === "held" || post.heldAt) {
-    return { ok: false, reason: "Release the hold before approving this post for publish" };
-  }
   if (post.status === "published" || post.status === "rejected") {
     return { ok: false, reason: `Cannot approve a ${post.status} post` };
-  }
-  const datedApproval = datedApprovalDecision(post, now);
-  if (datedApproval) return datedApproval;
-  if (post.status === "expired" && post.isEvergreen !== true) {
-    return { ok: false, reason: "Restore this expired post before approving it for publish" };
   }
   const idem = evaluatePublishIdempotency(post);
   if (idem.zernioIds.length > 0) {
@@ -503,9 +505,6 @@ export function evaluateApproveForPublish(
   }
   if (Number.isNaN(new Date(post.scheduledFor).getTime())) {
     return { ok: false, reason: "Post has an invalid scheduled time" };
-  }
-  if (slotPastApprovalWindow(post, now, windowMs)) {
-    return { ok: false, reason: APPROVAL_WINDOW_REASON };
   }
   if (postTargetsTikTok(post.platforms)) {
     const tiktok = validateTikTokPost(post, {
@@ -518,15 +517,24 @@ export function evaluateApproveForPublish(
       return { ok: false, reason: tiktok.errors.join("; ") };
     }
   }
-  const publishDuplicate = findRecentVehicleDuplicate(post, siblings, undefined, "publish");
-  if (publishDuplicate) {
-    return { ok: false, reason: recentVehicleBlockReason(publishDuplicate, "publish") };
+
+  const warnings: string[] = [];
+  if (post.status === "held" || post.heldAt) {
+    warnings.push(post.heldReason ? `${HOLD_OVERRIDE_NOTE}: ${post.heldReason}` : HOLD_OVERRIDE_NOTE);
   }
-  const queueDuplicate = findRecentVehicleDuplicate(post, siblings);
-  if (queueDuplicate) {
-    return { ok: false, reason: recentVehicleBlockReason(queueDuplicate, "queue") };
+  if (post.status === "expired") {
+    warnings.push("Approval restores this expired post");
   }
-  return { ok: true, reason: "ok" };
+  if (datedOccasionPassed(post, now)) {
+    warnings.push(DATED_APPROVAL_OVERRIDE_NOTE);
+  }
+  if (slotPastApprovalWindow(post, now, windowMs)) {
+    warnings.push(APPROVAL_WINDOW_OVERRIDE_NOTE);
+  }
+  const photo = photoDuplicateDisposition(post, siblings, "approval", now.toISOString());
+  if (photo.action === "flag" && photo.reason) warnings.push(photo.reason);
+
+  return warnings.length > 0 ? { ok: true, reason: "ok", warnings } : { ok: true, reason: "ok" };
 }
 
 function pushReason(reasons: string[], reason: string | null | undefined) {
@@ -555,12 +563,9 @@ export function listPublishBlockReasons(
   if (!idem.ok) pushReason(reasons, idem.reason);
 
   const siblings = options.siblings ?? [];
-  const publishDuplicate = findRecentVehicleDuplicate(post, siblings, undefined, "publish");
-  if (publishDuplicate) {
-    pushReason(reasons, recentVehicleBlockReason(publishDuplicate, "publish"));
-  } else {
-    const queueDuplicate = findRecentVehicleDuplicate(post, siblings);
-    if (queueDuplicate) pushReason(reasons, recentVehicleBlockReason(queueDuplicate, "queue"));
+  if (!hasExplicitPublishApproval(post)) {
+    const photo = photoDuplicateDisposition(post, siblings, "automated", now.toISOString());
+    if (photo.action === "hold" && photo.reason) pushReason(reasons, photo.reason);
   }
 
   if (post.publishBackoffUntil) {
@@ -589,6 +594,29 @@ export function listPublishBlockReasons(
     if (!approve.ok) pushReason(reasons, approve.reason);
   }
   return reasons;
+}
+
+export function listPolicyFlagMessages(
+  post: PublishGatePost,
+  siblings: PublishGatePost[] = [],
+  now = new Date(),
+): string[] {
+  const messages = parsePolicyFlags(post.policyFlags).map((flag) => flag.message);
+  if (hasExplicitPublishApproval(post)) {
+    const photo = photoDuplicateDisposition(post, siblings, "publish", now.toISOString());
+    if (photo.action === "flag" && photo.reason && !messages.includes(photo.reason)) {
+      messages.push(photo.reason);
+    }
+  }
+  if (
+    hasExplicitPublishApproval(post)
+    && datedOccasionPassed(post, now)
+    && !approvalOverridesDatedExpiry(post, now)
+    && !messages.includes(DATED_PUBLISH_BLOCK_REASON)
+  ) {
+    messages.push(DATED_PUBLISH_BLOCK_REASON);
+  }
+  return messages;
 }
 
 export function buildRestoreExpiredPatch() {

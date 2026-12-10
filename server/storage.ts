@@ -46,7 +46,7 @@ import { copyFileSync, existsSync, mkdirSync } from "fs";
 import { homedir } from "os";
 import path from "path";
 import { sanitizeLegacyCaption } from "./post-sanitizer";
-import { applyDatedPostColumnMigration } from "./post-column-migration";
+import { applyDatedPostColumnMigration, applyPhotoDedupColumnMigration } from "./post-column-migration";
 
 function resolveDatabasePath() {
   const configuredPath = process.env.POSTENGINE_DB_PATH?.trim() || process.env.SQLITE_PATH?.trim();
@@ -529,6 +529,7 @@ export class DatabaseStorage implements IStorage {
       sqlite.exec(`ALTER TABLE posts ADD COLUMN tiktok_settings TEXT;`);
     }
     applyDatedPostColumnMigration(sqlite);
+    applyPhotoDedupColumnMigration(sqlite);
 
     const dealershipColumns = sqlite.prepare(`PRAGMA table_info(dealerships)`).all() as Array<{ name: string }>;
     const dealershipColumnNames = new Set(dealershipColumns.map((col) => col.name));

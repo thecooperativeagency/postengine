@@ -46,6 +46,8 @@ export const posts = sqliteTable(
     ctaBlock: text("cta_block"), // dealership-specific CTA
     captionExact: integer("caption_exact", { mode: "boolean" }).notNull().default(false),
     mediaUrls: text("media_urls"), // JSON array of URLs
+    /** JSON array of SHA-256 hex digests, aligned with mediaUrls. Null entries when unknown. */
+    mediaHashes: text("media_hashes"),
     mediaType: text("media_type").default("image"), // image, video, carousel
     platforms: text("platforms").default('["instagram","facebook"]'), // JSON array
     scheduledFor: text("scheduled_for"), // ISO datetime
@@ -77,6 +79,8 @@ export const posts = sqliteTable(
     igCollaborators: text("ig_collaborators"),
     /** JSON array of { username } for Instagram user tags. Null when unset. */
     igUserTags: text("ig_user_tags"),
+    /** JSON array of { message, at, relatedPostId? } soft-block flags. Approval does not clear these. */
+    policyFlags: text("policy_flags"),
     createdAt: text("created_at").notNull().$defaultFn(() => new Date().toISOString()),
   },
   (table) => ({

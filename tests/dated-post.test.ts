@@ -7,6 +7,7 @@ import {
   DATED_PUBLISH_BLOCK_REASON,
   EXPIRED_OCCASION_APPROVAL_REASON,
   PAST_OCCASION_APPROVAL_REASON,
+  approvalOverridesDatedExpiry,
   approvePublishStatus,
   classifyPostText,
   pollerSkipsPost,
@@ -14,8 +15,9 @@ import {
 } from "../server/dated-post";
 import { applyDatedPostBackfill } from "../server/dated-post-backfill";
 import { applyMissedSlotReschedule } from "../server/missed-slot";
-import { applyDatedPostColumnMigration } from "../server/post-column-migration";
+import { applyDatedPostColumnMigration, applyPhotoDedupColumnMigration } from "../server/post-column-migration";
 import {
+  DATED_APPROVAL_OVERRIDE_NOTE,
   evaluateApproveForPublish,
   evaluatePublishGate,
   formatChicagoYmd,
@@ -234,16 +236,25 @@ test("the poller skips expired posts and past-occasion posts", () => {
     isEvergreen: true,
   });
 
+  const approvedBefore = post({
+    ...pastOccasion,
+    id: 24,
+    approvedAt: "2026-11-20T16:00:00.000Z",
+  });
+
   assert.equal(pollerSkipsPost(expired, AFTER_THANKSGIVING), true);
-  assert.equal(pollerSkipsPost(pastOccasion, AFTER_THANKSGIVING), true);
+  assert.equal(approvalOverridesDatedExpiry(pastOccasion, AFTER_THANKSGIVING), true);
+  assert.equal(pollerSkipsPost(pastOccasion, AFTER_THANKSGIVING), false);
+  assert.equal(pollerSkipsPost(approvedBefore, AFTER_THANKSGIVING), true);
   assert.equal(pollerSkipsPost(evergreenOverride, AFTER_THANKSGIVING), false);
   assert.equal(pollerSkipsPost(ready, AFTER_THANKSGIVING), false);
-  assert.deepEqual(selectPublishablePosts([ready, expired, pastOccasion, evergreenOverride], AFTER_THANKSGIVING).map((row) => row.id), [20, 23]);
-  assert.equal(evaluatePublishGate(pastOccasion, AFTER_THANKSGIVING).reason, DATED_PUBLISH_BLOCK_REASON);
+  assert.deepEqual(selectPublishablePosts([ready, expired, pastOccasion, approvedBefore, evergreenOverride], AFTER_THANKSGIVING).map((row) => row.id), [20, 22, 23]);
+  assert.equal(evaluatePublishGate(pastOccasion, AFTER_THANKSGIVING).ok, true);
+  assert.equal(evaluatePublishGate(approvedBefore, AFTER_THANKSGIVING).reason, DATED_PUBLISH_BLOCK_REASON);
   assert.equal(evaluatePublishGate(expired, AFTER_THANKSGIVING).ok, false);
 });
 
-test("approve refuses an expired or past-occasion post unless isEvergreen was set", () => {
+test("approve of a past-occasion post is allowed because the approval is after the date", () => {
   const past = post({
     id: 30,
     dealershipId: 1,
@@ -252,9 +263,9 @@ test("approve refuses an expired or past-occasion post unless isEvergreen was se
     occasionDate: "2026-11-27",
     scheduledFor: "2026-11-28T15:00:00.000Z",
   });
-  const refused = evaluateApproveForPublish(past, [], AFTER_THANKSGIVING);
-  assert.equal(refused.ok, false);
-  assert.equal(refused.reason, PAST_OCCASION_APPROVAL_REASON);
+  const allowed = evaluateApproveForPublish(past, [], AFTER_THANKSGIVING);
+  assert.equal(allowed.ok, true);
+  assert.ok(allowed.warnings?.includes(DATED_APPROVAL_OVERRIDE_NOTE));
 
   const expired = post({
     ...past,
@@ -263,8 +274,8 @@ test("approve refuses an expired or past-occasion post unless isEvergreen was se
     expiredReason: "Dated post occasion passed (Thanksgiving)",
   });
   const expiredDecision = evaluateApproveForPublish(expired, [], AFTER_THANKSGIVING);
-  assert.equal(expiredDecision.ok, false);
-  assert.equal(expiredDecision.reason, EXPIRED_OCCASION_APPROVAL_REASON);
+  assert.equal(expiredDecision.ok, true);
+  assert.ok(expiredDecision.warnings?.some((warning) => /expired|occasion/i.test(warning)));
 
   const overridden = post({
     ...expired,
@@ -272,7 +283,9 @@ test("approve refuses an expired or past-occasion post unless isEvergreen was se
     isEvergreen: true,
     scheduledFor: "2026-11-29T16:00:00.000Z",
   });
-  assert.equal(evaluateApproveForPublish(overridden, [], AFTER_THANKSGIVING).ok, true);
+  const evergreenDecision = evaluateApproveForPublish(overridden, [], AFTER_THANKSGIVING);
+  assert.equal(evergreenDecision.ok, true);
+  assert.equal(evergreenDecision.warnings?.includes(DATED_APPROVAL_OVERRIDE_NOTE), false);
 
   assert.equal(approvePublishStatus(0, [{ error: PAST_OCCASION_APPROVAL_REASON }]), 400);
   assert.equal(approvePublishStatus(0, [{ error: EXPIRED_OCCASION_APPROVAL_REASON }]), 400);
@@ -363,9 +376,31 @@ test("dated-post migration adds nullable columns without rewriting existing rows
   sqlite.close();
 });
 
+test("photo dedup migration adds nullable columns and leaves existing rows alone", () => {
+  const sqlite = new Database(":memory:");
+  sqlite.exec(`CREATE TABLE posts (id INTEGER PRIMARY KEY, status TEXT NOT NULL, media_urls TEXT);`);
+  sqlite.prepare("INSERT INTO posts (status, media_urls) VALUES (?, ?)").run("queued", '["https://cdn.example.com/a.jpg"]');
+  const added = applyPhotoDedupColumnMigration(sqlite);
+  assert.deepEqual(added, ["media_hashes", "policy_flags"]);
+  assert.deepEqual(applyPhotoDedupColumnMigration(sqlite), []);
+  const row = sqlite.prepare("SELECT status, media_urls, media_hashes, policy_flags FROM posts").get() as {
+    status: string;
+    media_urls: string;
+    media_hashes: string | null;
+    policy_flags: string | null;
+  };
+  assert.equal(row.status, "queued");
+  assert.equal(row.media_urls, '["https://cdn.example.com/a.jpg"]');
+  assert.equal(row.media_hashes, null);
+  assert.equal(row.policy_flags, null);
+  sqlite.close();
+});
+
 test("post schema exposes occasionDate, expiresAt, and isEvergreen", () => {
   assert.equal(posts.occasionDate.name, "occasion_date");
   assert.equal(posts.expiresAt.name, "expires_at");
   assert.equal(posts.isEvergreen.name, "is_evergreen");
   assert.equal(posts.expiredReason.name, "expired_reason");
+  assert.equal(posts.mediaHashes.name, "media_hashes");
+  assert.equal(posts.policyFlags.name, "policy_flags");
 });
